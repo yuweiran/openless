@@ -1863,6 +1863,25 @@ struct FrozenNativeInsertionParams {
 }
 
 impl FrozenNativeInsertionParams {
+    fn delivery_mode(
+        &self,
+        wecom_web: bool,
+    ) -> Result<openless_core::shared_types::WindowsInsertionMode, BackendError> {
+        use openless_core::shared_types::WindowsInsertionMode;
+        if wecom_web && self.windows_insertion_mode == WindowsInsertionMode::Tsf {
+            // WXWorkWeb can stop responding to synchronous IME probes. Avoid both
+            // the probe retry loop and the per-character fallback for this host.
+            if !self.allow_non_tsf_fallback {
+                return Err(BackendError::new(
+                    BackendErrorCode::Unsupported,
+                    "TSF is unavailable in WeCom web documents and fallback is disabled",
+                ));
+            }
+            return Ok(WindowsInsertionMode::Paste);
+        }
+        Ok(self.windows_insertion_mode)
+    }
+
     fn retains_cleanup_on_terminal_error(&self) -> bool {
         true
     }
@@ -1907,7 +1926,6 @@ pub(crate) struct NativeTextInserter {
     backend: BackendSlot,
     insertion_target: Option<crate::selection::SelectionInsertionTarget>,
     frozen_params: Option<FrozenNativeInsertionParams>,
-    ime_target: Option<crate::windows_ime_ipc::ImeSubmitTarget>,
     windows_ime: Arc<crate::windows_ime_session::WindowsImeSessionController>,
 }
 
@@ -1958,9 +1976,11 @@ impl VocabPlacementState {
             .iter()
             .find(|(key, _)| *key == id)
             .map(|(_, target)| target.clone());
-        target
-            .as_ref()
-            .is_some_and(crate::selection::selection_insertion_target_is_current)
+        target.as_ref().is_some_and(|target| {
+            crate::selection::observation_target_identity_if_current(target).is_some_and(|id| {
+                crate::host_document::focused_input_identity().as_deref() == Some(id)
+            })
+        })
     }
 
     pub(crate) fn snapshot(&self, id: u64) -> Option<crate::vocab_card_placement::AnchorSnapshot> {
@@ -2041,7 +2061,6 @@ impl NativeTextInserter {
             insertion_target: None,
             references: None,
             frozen_params: None,
-            ime_target: None,
             windows_ime: Arc::new(crate::windows_ime_session::WindowsImeSessionController::new()),
         }
     }
@@ -2061,7 +2080,80 @@ mod frozen_native_insertion_tests {
     };
 
     #[test]
-    fn cleanup_retention_covers_all_native_insertion_modes() {
+    fn wecom_web_skips_tsf_composition_and_uses_only_authorized_fallbacks() {
+        let prefs = crate::types::UserPreferences {
+            windows_insertion_mode: WindowsInsertionMode::Tsf,
+            windows_composition_input: true,
+            allow_non_tsf_insertion_fallback: true,
+            insert_at_current_cursor: false,
+            ..openless_core::UserPreferences::default_for_profile(
+                &crate::build_identity::platform_profile(),
+            )
+        };
+        let mut target = crate::selection::SelectionInsertionTarget::default();
+        target.wecom_web = true;
+        let mut inserter = NativeTextInserter::new(app_handle_slot(), backend_slot());
+        inserter.insertion_target = Some(target.clone());
+        let policy = inserter.resolve_session_policy(&prefs, Some("unrelated app"));
+        assert!(!policy.composition_input);
+        assert!(!policy.allow_streaming);
+
+        let mut params = FrozenNativeInsertionParams::from_preferences(&prefs, None);
+        assert_eq!(
+            params.delivery_mode(target.wecom_web).unwrap(),
+            WindowsInsertionMode::Paste
+        );
+        params.allow_non_tsf_fallback = false;
+        assert_eq!(
+            params.delivery_mode(target.wecom_web).unwrap_err().code,
+            BackendErrorCode::Unsupported
+        );
+        assert_eq!(params.delivery_mode(false).unwrap(), WindowsInsertionMode::Tsf);
+        for mode in [WindowsInsertionMode::Paste, WindowsInsertionMode::SendInput] {
+            params.windows_insertion_mode = mode;
+            assert_eq!(params.delivery_mode(target.wecom_web).unwrap(), mode);
+        }
+    }
+
+    #[tokio::test]
+    async fn current_cursor_without_fallback_respects_the_destination_and_missing_focus() {
+        use crate::selection::{DictationTarget, SelectionInsertionTarget};
+
+        let mut context = DictationContext::default();
+        context.insertion.windows_insertion_mode = WindowsInsertionMode::Tsf;
+        context.insertion.insert_at_current_cursor = true;
+        context.insertion.allow_non_tsf_fallback = false;
+        for (from_wecom, to_wecom, expected) in [
+            (false, true, BackendErrorCode::Unsupported),
+            (true, false, BackendErrorCode::Platform),
+        ] {
+            let mut original = SelectionInsertionTarget::default();
+            original.wecom_web = from_wecom;
+            let target = Arc::new(DictationTarget::new(original));
+            // Provide the final window without interacting with the test runner's desktop.
+            target.for_delivery(true, || {
+                let mut destination = SelectionInsertionTarget::default();
+                destination.wecom_web = to_wecom;
+                destination
+            });
+            let session = NativeTextInsertionSession {
+                _references: None,
+                session_id: SessionId::new(),
+                backend: backend_slot(),
+                context: Arc::new(context.clone()),
+                insertion_target: target,
+                frozen_params: FrozenNativeInsertionParams::from_context(&context),
+                finished: Arc::new(AtomicBool::new(false)),
+                windows_ime: Arc::new(Default::default()),
+                composition: Arc::new(WindowsComposition::new()),
+            };
+            let error = session.finish("spoken".into()).await.unwrap_err();
+            assert_eq!(error.code, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_retention_covers_all_native_insertion_modes() {
         for mode in [
             WindowsInsertionMode::Tsf,
             WindowsInsertionMode::SendInput,
@@ -2079,8 +2171,10 @@ mod frozen_native_insertion_tests {
             {
                 let mut inserter = NativeTextInserter::new(app_handle_slot(), backend_slot());
                 inserter.insertion_target = Some(Default::default());
-                let session =
-                    runtime::block_on(inserter.begin(SessionId::new(), Arc::new(context))).unwrap();
+                let session = inserter
+                    .begin(SessionId::new(), Arc::new(context))
+                    .await
+                    .unwrap();
                 assert_eq!(
                     session.retains_cleanup_on_terminal_error(),
                     expected,
@@ -2212,7 +2306,7 @@ impl NativeTextInserter {
         session_id: Option<SessionId>,
         preferences: Option<&crate::types::UserPreferences>,
     ) -> Option<CapturedTextTarget> {
-        let insertion_target = crate::selection::capture_selection_insertion_target();
+        let insertion_target = crate::selection::capture_dictation_insertion_target();
         let front_app = crate::selection::front_app_for_target(&insertion_target);
         let freeze = |prefs: &crate::types::UserPreferences| {
             FrozenNativeInsertionParams::from_preferences(prefs, front_app.as_deref())
@@ -2227,13 +2321,11 @@ impl NativeTextInserter {
         let references = session_id
             .filter(|_| crate::selection::selection_insertion_target_is_captured(&insertion_target))
             .map(crate::dictation_references::bind_target);
-        let ime_target = insertion_target.ime_submit_target();
         Some(CapturedTextTarget {
             inserter: Arc::new(Self {
                 insertion_target: Some(insertion_target.clone()),
                 references,
                 frozen_params: frozen,
-                ime_target,
                 ..self.clone()
             }),
             host_context: Arc::new(NativeHostContextAdapter::for_target(
@@ -2273,6 +2365,10 @@ impl CoreTextInserter for NativeTextInserter {
                 allow_streaming: mode == WindowsInsertionMode::SendInput,
                 composition_input: composition
                     && mode == WindowsInsertionMode::Tsf
+                    && !self
+                        .insertion_target
+                        .as_ref()
+                        .is_some_and(|target| target.wecom_web)
                     && !insert_at_current_cursor,
             }
         }
@@ -2319,12 +2415,10 @@ impl CoreTextInserter for NativeTextInserter {
         let insertion_target = self.insertion_target.clone();
         let references = self.references.clone();
         let frozen_params = self.native_params(&context);
-        let ime_target = self.ime_target;
         let windows_ime = Arc::clone(&self.windows_ime);
         Box::pin(async move {
             let insertion_target = insertion_target
-                .unwrap_or_else(crate::selection::capture_selection_insertion_target);
-            let ime_target = ime_target.or_else(|| insertion_target.ime_submit_target());
+                .unwrap_or_else(crate::selection::capture_dictation_insertion_target);
             if let Some(handle) = app.lock().as_ref() {
                 if let Some(state) = desktop_host::placement(handle) {
                     state.remember_target(session_id, insertion_target.clone());
@@ -2336,20 +2430,21 @@ impl CoreTextInserter for NativeTextInserter {
                 _references: references,
                 backend,
                 context,
-                insertion_target,
+                insertion_target: Arc::new(crate::selection::DictationTarget::new(insertion_target)),
                 frozen_params,
                 finished: Arc::new(AtomicBool::new(false)),
                 windows_ime,
-                ime_target,
                 composition: Arc::new(WindowsComposition::new()),
             });
             if session.context.insertion.composition_input
+                && !session.frozen_params.insert_at_current_cursor
+                && !session.insertion_target.active().wecom_web
                 && !crate::dictation_references::active(session_id)
             {
                 log::info!(
                     "[core-adapter] TSF composition enabled mode={:?} target={:?} stable_transcription={}",
                     session.frozen_params.windows_insertion_mode,
-                    session.ime_target,
+                    session.insertion_target.active().ime_submit_target(),
                     session.context.recording.transcribe_after_stop,
                 );
                 if let Err(error) = session.restore_insertion_target() {
@@ -2379,11 +2474,10 @@ struct NativeTextInsertionSession {
     session_id: SessionId,
     backend: BackendSlot,
     context: Arc<DictationContext>,
-    insertion_target: crate::selection::SelectionInsertionTarget,
+    insertion_target: Arc<crate::selection::DictationTarget>,
     frozen_params: FrozenNativeInsertionParams,
     finished: Arc<AtomicBool>,
     windows_ime: Arc<crate::windows_ime_session::WindowsImeSessionController>,
-    ime_target: Option<crate::windows_ime_ipc::ImeSubmitTarget>,
     composition: Arc<WindowsComposition>,
 }
 
@@ -2458,7 +2552,7 @@ impl NativeTextInsertionSession {
             session_id: self.session_id.to_string(),
             text,
             created_at: chrono::Utc::now().to_rfc3339(),
-            target: self.ime_target,
+            target: self.insertion_target.active().ime_submit_target(),
             op,
             composition_owner: self.composition.owner,
             composition_process_id: composition_process_instance_id(),
@@ -2583,8 +2677,11 @@ impl NativeTextInsertionSession {
         if self.composition_conflicted() {
             return Err(Self::composition_conflict_error());
         }
-        if self.frozen_params.windows_insertion_mode
-            != openless_core::shared_types::WindowsInsertionMode::Tsf
+        if self.frozen_params.insert_at_current_cursor
+            || self
+                .frozen_params
+                .delivery_mode(self.insertion_target.active().wecom_web)?
+                != openless_core::shared_types::WindowsInsertionMode::Tsf
         {
             return Err(BackendError::new(
                 BackendErrorCode::Unsupported,
@@ -2665,8 +2762,9 @@ impl NativeTextInsertionSession {
     }
 
     fn restore_insertion_target(&self) -> Result<(), BackendError> {
+        let target = self.insertion_target.active();
         if self.frozen_params.insert_at_current_cursor {
-            if crate::selection::selection_insertion_target_is_cancelled(&self.insertion_target) {
+            if crate::selection::selection_insertion_target_is_cancelled(target) {
                 return Err(BackendError::new(
                     BackendErrorCode::Cancelled,
                     "dictation was cancelled before text insertion",
@@ -2674,7 +2772,7 @@ impl NativeTextInsertionSession {
             }
             return Ok(());
         }
-        crate::selection::reactivate_dictation_insertion_target(&self.insertion_target)
+        crate::selection::reactivate_dictation_insertion_target(target)
             .then_some(())
             .ok_or_else(|| {
                 BackendError::new(
@@ -2730,12 +2828,16 @@ impl NativeTextInsertionSession {
     }
 
     async fn insert_final(&self, text: String) -> Result<InsertOutcome, BackendError> {
+        let destination = self.insertion_target.for_delivery(
+            self.frozen_params.insert_at_current_cursor,
+            crate::selection::capture_dictation_window,
+        );
         {
             let parts = crate::dictation_references::delivery_plan(self.session_id, &text);
             if let Some(parts) = crate::insertion::material_delivery::prepare(parts, || {
                 self.restore_insertion_target()
             })? {
-                let target = self.insertion_target.clone();
+                let target = destination.clone();
                 let restore = self.frozen_params.restore_clipboard_after_paste;
                 let shortcut = self.frozen_params.paste_shortcut;
                 let insert_at_current_cursor = self.frozen_params.insert_at_current_cursor;
@@ -2746,29 +2848,29 @@ impl NativeTextInsertionSession {
                             "dictation was cancelled before material delivery",
                         ));
                     }
-                    if !insert_at_current_cursor
-                        && !crate::selection::material_insertion_target_is_current(&target)
-                    {
+                    let still_current = || {
+                        if insert_at_current_cursor {
+                            crate::selection::dictation_destination_is_current(&target)
+                        } else {
+                            crate::selection::material_insertion_target_is_current(&target)
+                        }
+                    };
+                    if !still_current() {
                         return Err(BackendError::new(
                             BackendErrorCode::InvalidState,
-                            "original material target changed",
+                            "material target changed",
                         )
                         .target_unavailable());
                     }
-                    let expected_position = if insert_at_current_cursor {
-                        None
-                    } else {
-                        crate::host_document::focused_input_position()
-                    };
+                    let expected_position =
+                        if insert_at_current_cursor || !target.allows_document_readback() {
+                            None
+                        } else {
+                            crate::host_document::focused_input_position()
+                        };
                     let continuity = crate::insertion::material_delivery::TargetContinuity::new(
                         expected_position,
-                        || {
-                            if insert_at_current_cursor {
-                                !crate::selection::selection_insertion_target_is_cancelled(&target)
-                            } else {
-                                crate::selection::material_insertion_target_is_current(&target)
-                            }
-                        },
+                        still_current,
                         crate::host_document::focused_input_position,
                         openless_core::dictation_references::observed_input_epoch,
                     );
@@ -2819,7 +2921,7 @@ impl NativeTextInsertionSession {
                 }
                 if self.frozen_params.allow_non_tsf_fallback {
                     let params = self.frozen_params.clone();
-                    let target = self.insertion_target.clone();
+                    let target = destination.clone();
                     let status = runtime::spawn_blocking(move || {
                         windows_unicode_fallback(&params, &target, &text)
                     })
@@ -2842,16 +2944,28 @@ impl NativeTextInsertionSession {
             return Err(error);
         }
         {
-            let status = match self.frozen_params.windows_insertion_mode {
+            let wecom_web = destination.wecom_web;
+            let mode = self.frozen_params.delivery_mode(wecom_web)?;
+            if wecom_web {
+                log::info!("[core-adapter] Windows compatibility mode={mode:?} UIA readback disabled");
+            }
+            let status = match mode {
                 openless_core::shared_types::WindowsInsertionMode::Tsf => {
                     let request = crate::windows_ime_ipc::ImeSubmitRequest::plain_commit(
                         self.session_id.to_string(),
                         text.clone(),
-                        self.ime_target,
+                        destination.ime_submit_target(),
                         composition_process_instance_id(),
                     );
                     let mut recovered = false;
                     let status = loop {
+                        // Recovery can outlive a focus change. The IME on the
+                        // previous thread may still be ready in the background.
+                        if self.frozen_params.insert_at_current_cursor
+                            && !crate::selection::dictation_destination_is_current(destination)
+                        {
+                            break crate::types::InsertStatus::Failed;
+                        }
                         match self.windows_ime.submit(request.clone()).await {
                             Ok(status) => break status,
                             Err(error) if error.is_outcome_unknown() => {
@@ -2901,7 +3015,7 @@ impl NativeTextInsertionSession {
                         && self.frozen_params.allow_non_tsf_fallback
                     {
                         let params = self.frozen_params.clone();
-                        let target = self.insertion_target.clone();
+                        let target = destination.clone();
                         runtime::spawn_blocking(move || {
                             windows_unicode_fallback(&params, &target, &text)
                         })
@@ -2915,7 +3029,7 @@ impl NativeTextInsertionSession {
                 }
                 openless_core::shared_types::WindowsInsertionMode::SendInput => {
                     let params = self.frozen_params.clone();
-                    let target = self.insertion_target.clone();
+                    let target = destination.clone();
                     runtime::spawn_blocking(move || {
                         windows_unicode_fallback(&params, &target, &text)
                     })
@@ -2926,11 +3040,11 @@ impl NativeTextInsertionSession {
                 }
                 openless_core::shared_types::WindowsInsertionMode::Paste => {
                     let backend = Arc::clone(&self.backend);
-                    let observe = self.context.insertion.observe_edits;
+                    let observe = self.context.insertion.observe_edits
+                        && destination.allows_document_readback();
                     let restore = self.frozen_params.restore_clipboard_after_paste;
                     let shortcut = self.frozen_params.paste_shortcut;
-                    let target = self.insertion_target.clone();
-                    let insert_at_current_cursor = self.frozen_params.insert_at_current_cursor;
+                    let target = destination.clone();
                     runtime::spawn_blocking(move || {
                         crate::host_document::insert_with_delivery_check(
                             &text,
@@ -2949,7 +3063,7 @@ impl NativeTextInsertionSession {
                             || {
                                 let inserter = crate::insertion::TextInserter::new();
                                 inserter.insert_guarded(&text, restore, shortcut, None, || {
-                                    windows_paste_target_allows(insert_at_current_cursor, &target)
+                                    crate::selection::dictation_destination_is_current(&target)
                                 })
                             },
                         )
@@ -2981,10 +3095,10 @@ impl NativeTextInsertionSession {
         &self,
         text: String,
     ) -> Result<InsertOutcome, BackendError> {
-        let target = self.insertion_target.clone();
+        let target = self.insertion_target.active().clone();
         let params = self.frozen_params.clone();
         runtime::spawn_blocking(move || {
-            let allow_paste = windows_paste_target_allows(params.insert_at_current_cursor, &target);
+            let allow_paste = crate::selection::dictation_destination_is_current(&target);
             if allow_paste {
                 log::info!(
                     "[core-adapter] Windows target guard passed (insert_at_current_cursor={}); falling back to guarded clipboard paste",
@@ -2993,7 +3107,7 @@ impl NativeTextInsertionSession {
                 map_insert_status(windows_clipboard_paste_fallback_guarded(
                     &params,
                     &text,
-                    || windows_paste_target_allows(params.insert_at_current_cursor, &target),
+                    || crate::selection::dictation_destination_is_current(&target),
                 ))
             } else {
                 log::info!(
@@ -3140,17 +3254,6 @@ impl TextInsertionSession for NativeTextInsertionSession {
 
 const WINDOWS_LONG_FALLBACK_PASTE_THRESHOLD: usize = 120;
 
-fn windows_paste_target_allows(
-    insert_at_current_cursor: bool,
-    target: &crate::selection::SelectionInsertionTarget,
-) -> bool {
-    if insert_at_current_cursor {
-        !crate::selection::selection_insertion_target_is_cancelled(target)
-    } else {
-        crate::selection::dictation_destination_is_current(target)
-    }
-}
-
 fn windows_clipboard_paste_fallback_guarded(
     params: &FrozenNativeInsertionParams,
     text: &str,
@@ -3191,12 +3294,12 @@ fn windows_unicode_fallback(
             text.chars().count()
         );
         return windows_clipboard_paste_fallback_guarded(params, text, || {
-            windows_paste_target_allows(params.insert_at_current_cursor, target)
+            crate::selection::dictation_destination_is_current(target)
         });
     }
 
     let inserter = crate::insertion::TextInserter::new();
-    if !windows_paste_target_allows(params.insert_at_current_cursor, target) {
+    if !crate::selection::dictation_destination_is_current(target) {
         return if crate::selection::selection_insertion_target_is_cancelled(target) {
             crate::types::InsertStatus::NotRequested
         } else {
@@ -3217,7 +3320,7 @@ fn windows_unicode_fallback(
         status
     } else {
         windows_clipboard_paste_fallback_guarded(params, text, || {
-            windows_paste_target_allows(params.insert_at_current_cursor, target)
+            crate::selection::dictation_destination_is_current(target)
         })
     }
 }

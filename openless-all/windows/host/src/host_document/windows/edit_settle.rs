@@ -1,9 +1,11 @@
 use std::time::{Duration, Instant};
 
 const QUIET_PERIOD: Duration = Duration::from_secs(2);
+const COMPOSITION_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(crate) struct EditSettle {
     changed_at: Option<Instant>,
+    last_probe: Option<Instant>,
     composing: bool,
 }
 
@@ -11,6 +13,7 @@ impl EditSettle {
     pub(crate) fn new(now: Instant) -> Self {
         Self {
             changed_at: Some(now),
+            last_probe: None,
             composing: false,
         }
     }
@@ -24,11 +27,22 @@ impl EditSettle {
             .is_some_and(|at| now.duration_since(at) >= QUIET_PERIOD)
     }
 
-    pub(crate) fn should_probe(&self) -> bool {
+    pub(crate) fn probe_due(&mut self, changed: bool, now: Instant) -> bool {
+        if changed {
+            self.mark_changed(now);
+            return true;
+        }
+        // Some IMEs end composition without sending another text change.
+        // Only a pending edit needs periodic provider checks.
         self.changed_at.is_some()
+            && (self.ready(now)
+                || self
+                    .last_probe
+                    .is_none_or(|at| now.duration_since(at) >= COMPOSITION_PROBE_INTERVAL))
     }
 
     pub(crate) fn observe_composition(&mut self, active: bool, now: Instant) {
+        self.last_probe = Some(now);
         if active || self.composing {
             self.mark_changed(now);
         }
@@ -71,11 +85,44 @@ mod tests {
     }
 
     #[test]
+    fn settled_editor_stays_idle_until_an_event_rearms_checks() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut settle = EditSettle::new(start);
+        assert!(settle.probe_due(false, start));
+        settle.observe_composition(false, start);
+        assert!(!settle.probe_due(false, at(250)));
+        assert!(settle.probe_due(false, at(500)));
+        settle.observe_composition(false, at(500));
+        assert!(settle.probe_due(false, at(2000)));
+        settle.clear();
+        for tick in 9..200 {
+            assert!(!settle.probe_due(false, at(tick * 250)));
+        }
+        assert!(settle.probe_due(true, at(50000)));
+        assert!(!settle.ready(at(51999)));
+        assert!(settle.ready(at(52000)));
+    }
+
+    #[test]
+    fn events_and_quiet_deadline_bypass_composition_probe_throttle() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut settle = EditSettle::new(start);
+        settle.observe_composition(false, start);
+        assert!(settle.probe_due(true, at(250)));
+        settle.observe_composition(false, at(2100));
+        assert!(!settle.probe_due(false, at(2200)));
+        assert!(settle.probe_due(false, at(2250)));
+        assert!(settle.ready(at(2250)));
+    }
+
+    #[test]
     fn short_pause_and_new_edit_do_not_release_the_old_candidate() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut settle = EditSettle::new(start);
-        assert!(settle.should_probe());
+        assert!(settle.probe_due(false, start));
         assert!(!settle.ready(at(700)));
         settle.mark_changed(at(1400));
         assert!(!settle.ready(at(3399)));
@@ -83,7 +130,7 @@ mod tests {
         settle.observe_composition(false, at(3400));
         assert!(settle.ready(at(3400)));
         settle.clear();
-        assert!(!settle.should_probe());
+        assert!(!settle.probe_due(false, at(3400)));
     }
 
     #[test]
@@ -91,10 +138,10 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut settle = EditSettle::new(start);
-        assert!(settle.should_probe());
+        assert!(settle.probe_due(false, start));
         settle.observe_composition(true, at(2000));
         assert!(!settle.ready(at(2000)));
-        assert!(settle.should_probe());
+        assert!(settle.probe_due(false, at(2500)));
         settle.observe_composition(true, at(8000));
         assert!(!settle.ready(at(8000)));
         settle.observe_composition(false, at(8100));

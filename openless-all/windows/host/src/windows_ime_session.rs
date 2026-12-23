@@ -180,6 +180,8 @@ mod tests {
             })
             .await;
 
-        assert!(matches!(result, Err(WindowsImeSessionError::Ipc(_))));
+        let error = result.expect_err("a missing target cannot receive an IME commit");
+        assert!(error.is_target_unavailable());
+        assert!(!error.is_outcome_unknown());
     }
 }

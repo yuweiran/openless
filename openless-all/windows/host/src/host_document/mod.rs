@@ -1,5 +1,7 @@
 mod uia_text;
 mod windows;
+pub(crate) use uia_text::InputPosition;
+pub(crate) use windows::capture_input_position;
 pub(crate) use windows::insert_with_delivery_check;
 pub(crate) use windows::focused_input_identity;
 pub(crate) use windows::focused_input_position;

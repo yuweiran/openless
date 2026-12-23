@@ -1,4 +1,4 @@
-use super::EditPair;
+use super::{EditPair, InputPosition};
 use crate::vocab_card_placement::{AnchorSnapshot, Rect};
 use openless_core::host_document::ObservedInsertion;
 use std::sync::{
@@ -93,6 +93,10 @@ pub(crate) fn focused_input_identity() -> Option<Vec<i32>> {
 }
 
 pub(crate) fn focused_input_position() -> Option<(u64, u64)> {
+    capture_input_position().exact()
+}
+
+pub(crate) fn capture_input_position() -> InputPosition {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageTimeoutW,
@@ -101,68 +105,111 @@ pub(crate) fn focused_input_position() -> Option<(u64, u64)> {
     unsafe {
         let foreground = GetForegroundWindow();
         let thread = GetWindowThreadProcessId(foreground, None);
-        let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        if thread == 0 || GetGUIThreadInfo(thread, &mut info).is_err() || info.hwndFocus.0.is_null() { return None; }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if thread == 0
+            || GetGUIThreadInfo(thread, &mut info).is_err()
+            || info.hwndFocus.0.is_null()
+        {
+            return InputPosition::Unavailable;
+        }
         let mut class = [0u16; 128];
         let size = GetClassNameW(info.hwndFocus, &mut class);
         if size <= 0 {
-            return None;
+            return InputPosition::Unavailable;
         }
         let class = String::from_utf16_lossy(&class[..size as usize]).to_ascii_lowercase();
         if class != "edit" && !class.starts_with("richedit") {
-            return focused_uia_position();
+            let mut pid = 0;
+            GetWindowThreadProcessId(info.hwndFocus, Some(&mut pid));
+            return focused_uia_position(pid);
         }
         let (mut start, mut end) = (u32::MAX, u32::MAX);
         let mut result = 0usize;
         const EM_GETSEL: u32 = 0x00b0;
-        if SendMessageTimeoutW(info.hwndFocus, EM_GETSEL, WPARAM(&mut start as *mut u32 as usize),
-            LPARAM(&mut end as *mut u32 as isize), SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, Some(&mut result)).0 == 0
-            || start == u32::MAX || end < start { return None; }
-        Some((start as u64, (end - start) as u64))
+        if SendMessageTimeoutW(
+            info.hwndFocus,
+            EM_GETSEL,
+            WPARAM(&mut start as *mut u32 as usize),
+            LPARAM(&mut end as *mut u32 as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            200,
+            Some(&mut result),
+        )
+        .0 == 0
+            || start == u32::MAX
+            || end < start
+        {
+            return InputPosition::Unavailable;
+        }
+        InputPosition::Exact(start as u64, (end - start) as u64)
     }
 }
 
-fn focused_uia_position() -> Option<(u64, u64)> {
-    with_voice_edit_uia(|uia| unsafe {
-        let element = uia
-            .GetFocusedElement()
-            .map_err(|_| "inputTargetUnavailable".to_string())?;
+unsafe fn measure_selection(
+    pattern: &IUIAutomationTextPattern,
+    ranges: &IUIAutomationTextRangeArray,
+) -> Result<InputPosition> {
+    let selection = ranges.GetElement(0)?;
+    let order = selection.CompareEndpoints(
+        TextPatternRangeEndpoint_Start,
+        &selection,
+        TextPatternRangeEndpoint_End,
+    )?;
+    let document = pattern.DocumentRange()?;
+    let range = selection.Clone()?;
+    super::uia_text::bounded_position(order, |endpoint, count| {
+        // Moving the start backward leaves the original end in place.
+        let moved = range.MoveEndpointByUnit(endpoint, TextUnit_Character, count)?;
+        let at_start =
+            range.CompareEndpoints(endpoint, &document, TextPatternRangeEndpoint_Start)? == 0;
+        Ok((moved, at_start))
+    })
+}
+
+fn focused_uia_position(pid: u32) -> InputPosition {
+    static TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let started = Instant::now();
+    let mut timed_out = false;
+    let position = with_voice_edit_uia(|uia| unsafe {
+        let mut failed = |error: windows::core::Error| {
+            timed_out = error.code().0 as u32 == UIA_E_TIMEOUT;
+            "inputTargetUnavailable".to_string()
+        };
+        let element = uia.GetFocusedElement().map_err(&mut failed)?;
         let pattern = element
             .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-            .map_err(|_| "inputTargetUnavailable".to_string())?;
-        let ranges = pattern
-            .GetSelection()
-            .map_err(|_| "inputTargetUnavailable".to_string())?;
-        if ranges.Length().unwrap_or(0) != 1 {
-            return Err("inputTargetUnavailable".into());
+            .map_err(&mut failed)?;
+        let ranges = pattern.GetSelection().map_err(&mut failed)?;
+        match ranges.Length().map_err(&mut failed)? {
+            0 => Ok(InputPosition::Unavailable),
+            1 => {
+                let position = measure_selection(&pattern, &ranges).map_err(failed);
+                Ok(position.unwrap_or(InputPosition::Unverified))
+            }
+            _ => Ok(InputPosition::Unverified),
         }
-        let selection = ranges
-            .GetElement(0)
-            .map_err(|_| "inputTargetUnavailable".to_string())?;
-        let offset = |endpoint| -> std::result::Result<u64, String> {
-            let range = selection
-                .Clone()
-                .map_err(|_| "inputTargetUnavailable".to_string())?;
-            range
-                .MoveEndpointByRange(TextPatternRangeEndpoint_Start, &selection, endpoint)
-                .map_err(|_| "inputTargetUnavailable".to_string())?;
-            let moved = range
-                .MoveEndpointByUnit(
-                    TextPatternRangeEndpoint_Start,
-                    TextUnit_Character,
-                    -i32::MAX,
-                )
-                .map_err(|_| "inputTargetUnavailable".to_string())?;
-            Ok(u64::from(moved.unsigned_abs()))
-        };
-        let start = offset(TextPatternRangeEndpoint_Start)?;
-        let end = offset(TextPatternRangeEndpoint_End)?;
-        Ok((
-            start,
-            end.checked_sub(start).ok_or("inputTargetUnavailable")?,
-        ))
     })
-    .ok()
+    .unwrap_or(if timed_out {
+        InputPosition::Unverified
+    } else {
+        InputPosition::Unavailable
+    });
+    let elapsed = started.elapsed();
+    if timed_out || elapsed >= Duration::from_millis(100) {
+        let timeouts = if timed_out {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            TIMEOUTS.load(Ordering::Relaxed)
+        };
+        log::warn!(
+            "[uia] slow position query pid={pid} elapsed_ms={} timed_out={timed_out} timeouts={timeouts}",
+            elapsed.as_millis()
+        );
+    }
+    position
 }
 
 pub(super) fn read_qa_selection() -> Option<String> {
@@ -1105,28 +1152,39 @@ unsafe fn composition_blocks(element: &IUIAutomationElement) -> bool {
 }
 
 unsafe fn observe(request: &Request) -> Result<()> {
-    if !crate::selection::selection_insertion_target_is_current(&request.target) {
+    const WATCH_INTERVAL: Duration = Duration::from_millis(250);
+
+    // Delivery and manual corrections both move the caret. Bind to the original
+    // window and editor, never to the pre-insertion position.
+    let current_identity = || {
+        if request.stop.load(Ordering::Acquire)
+            || GetForegroundWindow() != HWND(request.window as *mut _)
+        {
+            return None;
+        }
+        crate::selection::observation_target_identity_if_current(&request.target)
+    };
+    let Some(expected) = current_identity() else {
         return Ok(());
-    }
+    };
     let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
     let timeouts: IUIAutomation2 = uia.cast()?;
     timeouts.SetConnectionTimeout(200)?;
     timeouts.SetTransactionTimeout(200)?;
     let element = uia.GetFocusedElement()?;
-    if element.CurrentIsPassword()?.as_bool() || !allowed_process(&element)? {
+    if runtime_id(&element)?.as_slice() != expected
+        || element.CurrentIsPassword()?.as_bool()
+        || !allowed_process(&element)?
+    {
         return Ok(());
     }
-    let target_is_current = || {
-        !request.stop.load(Ordering::Acquire)
-            && crate::selection::selection_insertion_target_is_current(&request.target)
-            && GetForegroundWindow() == HWND(request.window as *mut _)
-    };
     let active = || -> Result<bool> {
-        Ok(target_is_current()
+        Ok(current_identity().is_some()
             && !element.CurrentIsPassword()?.as_bool()
             && uia
                 .CompareElements(&element, &uia.GetFocusedElement()?)?
-                .as_bool())
+                .as_bool()
+            && current_identity().is_some())
     };
     let started = Instant::now();
     let mut anchor = loop {
@@ -1180,14 +1238,18 @@ unsafe fn observe(request: &Request) -> Result<()> {
             return Ok(());
         }
         let mut settle = EditSettle::new(Instant::now());
-        while started.elapsed() < request.lifetime && active()? {
-            if dirty.swap(false, Ordering::AcqRel) {
-                settle.mark_changed(Instant::now());
+        while started.elapsed() < request.lifetime && current_identity().is_some() {
+            // Idle ticks only check Win32 and cancellation. UIA notifications
+            // re-arm the editor checks and IME settling after a stable snapshot.
+            if !settle.probe_due(dirty.swap(false, Ordering::AcqRel), Instant::now()) {
+                std::thread::sleep(WATCH_INTERVAL);
+                continue;
             }
-            if settle.should_probe() {
-                let composing = composition_blocks(&element);
-                settle.observe_composition(composing, Instant::now());
+            if !active()? {
+                break;
             }
+            let composing = composition_blocks(&element);
+            settle.observe_composition(composing, Instant::now());
             if settle.ready(Instant::now()) && !dirty.load(Ordering::Acquire) && active()? {
                 let current = read_text(&element)?;
                 let composing = composition_blocks(&element);
@@ -1211,7 +1273,7 @@ unsafe fn observe(request: &Request) -> Result<()> {
                                 composing
                             },
                             || {
-                                target_is_current()
+                                current_identity().is_some()
                                     && started.elapsed() < request.lifetime
                                     && !dirty.load(Ordering::Acquire)
                             },
@@ -1221,7 +1283,7 @@ unsafe fn observe(request: &Request) -> Result<()> {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(WATCH_INTERVAL);
         }
         Ok(())
     })();

@@ -158,6 +158,13 @@ enum DictationContextPurpose {
     QaVoice,
 }
 
+struct DictationClaim {
+    session_id: SessionId,
+    resources: Arc<crate::voice_session::VoiceResourceHold>,
+    insertion_preferences: Option<Box<UserPreferences>>,
+    capture_key: Option<PendingAudioCaptureKey>,
+}
+
 struct DictationReservation {
     session_id: SessionId,
     resources: Arc<crate::voice_session::VoiceResourceHold>,
@@ -6644,7 +6651,7 @@ impl OpenLessBackend {
                 .discard_pending_audio_capture(PendingAudioCaptureKey::Hotkey(press_id))
                 .await;
         }
-        let (intent, reservation) = if let HotkeyIntent::WaitForModifierGrace { press_id } = intent
+        let (intent, claim) = if let HotkeyIntent::WaitForModifierGrace { press_id } = intent
         {
             // Only modifier-only triggers pay this delay. The separate Combined
             // bridge can mark the same generation while this task is sleeping.
@@ -6658,45 +6665,47 @@ impl OpenLessBackend {
             if !remaining_grace.is_zero() {
                 tokio::time::sleep(remaining_grace).await;
             }
-            let (intent, reservation) = {
+            let (intent, claim) = {
                 let mut hotkey = self
                     .hotkey
                     .lock()
                     .expect("hotkey interpreter lock poisoned");
                 let intent = hotkey.after_modifier_grace(press_id, self.snapshot().dictation.phase);
-                let reservation = if matches!(intent, HotkeyIntent::Start { .. }) {
-                    Some(self.reserve_dictation_session(
+                let claim = if matches!(intent, HotkeyIntent::Start { .. }) {
+                    Some(self.claim_dictation_session(
+                        SessionId::new(),
                         &options.start,
                         Some(PendingAudioCaptureKey::Hotkey(press_id)),
                     ))
                 } else {
                     None
                 };
-                (intent, reservation)
+                (intent, claim)
             };
             if !matches!(intent, HotkeyIntent::Start { .. }) {
                 let _ = self
                     .discard_pending_audio_capture(PendingAudioCaptureKey::Hotkey(press_id))
                     .await;
             }
-            (intent, reservation)
+            (intent, claim)
         } else {
             match intent {
                 HotkeyIntent::Start { press_id } => {
-                    let reservation = {
+                    let claim = {
                         let hotkey = self
                             .hotkey
                             .lock()
                             .expect("hotkey interpreter lock poisoned");
                         hotkey.start_is_current(press_id).then(|| {
-                            self.reserve_dictation_session(
+                            self.claim_dictation_session(
+                                SessionId::new(),
                                 &options.start,
                                 Some(PendingAudioCaptureKey::Hotkey(press_id)),
                             )
                         })
                     };
-                    if reservation.is_some() {
-                        (intent, reservation)
+                    if claim.is_some() {
+                        (intent, claim)
                     } else {
                         let _ = self
                             .discard_pending_audio_capture(PendingAudioCaptureKey::Hotkey(press_id))
@@ -6717,11 +6726,13 @@ impl OpenLessBackend {
                 Ok(CliDispatchOutcome::Noop)
             }
             HotkeyIntent::Start { press_id } => {
-                // Reservation already claimed the session slot; release the
-                // hotkey dispatch gate before awaiting platform startup so a
-                // Toggle stop or cancel edge is never blocked behind startup.
+                // Starting is visible to key-up and cancellation. Release both
+                // hotkey locks before querying the focused native control.
                 drop(_dispatch_guard);
-                let result = match reservation.expect("Start intent must claim its session") {
+                let reservation = claim
+                    .expect("Start intent must claim its session")
+                    .and_then(|claim| self.bind_dictation_target(claim));
+                let result = match reservation {
                     Ok(reservation) => {
                         self.start_reserved_dictation(reservation, options.start)
                             .await
@@ -9583,6 +9594,16 @@ impl OpenLessBackend {
         options: &DictationStartOptions,
         capture_key: Option<PendingAudioCaptureKey>,
     ) -> Result<DictationReservation, BackendError> {
+        let claim = self.claim_dictation_session(session_id, options, capture_key)?;
+        self.bind_dictation_target(claim)
+    }
+
+    fn claim_dictation_session(
+        &self,
+        session_id: SessionId,
+        options: &DictationStartOptions,
+        capture_key: Option<PendingAudioCaptureKey>,
+    ) -> Result<DictationClaim, BackendError> {
         {
             let state = self.state.read().expect("backend state lock poisoned");
             ensure_running(&state)?;
@@ -9598,31 +9619,9 @@ impl OpenLessBackend {
             crate::voice_session::VoiceSessionKind::Dictation,
         )?;
         let starting_resources = self.voice_sessions.hold_resources(session_id)?;
-        // Freeze the destination and its matching host-context reader before context/credential
-        // awaits or feedback can change foreground focus. No native preparation happens yet.
         let insertion_preferences = options.insert_text.then(|| Box::new(self.get_preferences()));
-        let (inserter, host_context) = if let Some(preferences) = insertion_preferences.as_deref() {
-            match self
-                .deps
-                .text_inserter
-                .capture_target_with_preferences(session_id, preferences)
-            {
-                Some(captured) => (captured.inserter, captured.host_context),
-                None => (
-                    Arc::clone(&self.deps.text_inserter),
-                    Arc::clone(&self.deps.services.host_context),
-                ),
-            }
-        } else {
-            (
-                Arc::clone(&self.deps.text_inserter),
-                Arc::clone(&self.deps.services.host_context),
-            )
-        };
-        self.disarm_edit_observation();
-        // Context capture can await AX, a keyring, or another host service.
-        // Publish ownership before that first await so Esc/stop see Starting
-        // instead of an invisible lease which would begin recording later.
+        // Keep admission atomic with the press generation. The host must bind
+        // the target before the Starting event can trigger foreground feedback.
         {
             let mut state = self.state.write().expect("backend state lock poisoned");
             if let Err(error) = ensure_running(&state) {
@@ -9650,6 +9649,55 @@ impl OpenLessBackend {
             if options.output_target == DictationOutputTarget::ForegroundApp {
                 self.main_dictation_trace.begin(session_id);
             }
+        }
+        Ok(DictationClaim {
+            session_id,
+            resources: starting_resources,
+            insertion_preferences,
+            capture_key,
+        })
+    }
+
+    fn bind_dictation_target(
+        &self,
+        claim: DictationClaim,
+    ) -> Result<DictationReservation, BackendError> {
+        let DictationClaim {
+            session_id,
+            resources,
+            insertion_preferences,
+            capture_key,
+        } = claim;
+        // Stop the previous observer before probing the same editor. A slow
+        // capture can be cancelled and must not disarm a successor on return.
+        self.disarm_edit_observation();
+        // Capture immediately after the claim, before feedback or any await.
+        let captured = insertion_preferences.as_deref().and_then(|preferences| {
+            self.deps
+                .text_inserter
+                .capture_target_with_preferences(session_id, preferences)
+        });
+        let (inserter, host_context) = match captured {
+            Some(captured) => (captured.inserter, captured.host_context),
+            None => (
+                Arc::clone(&self.deps.text_inserter),
+                Arc::clone(&self.deps.services.host_context),
+            ),
+        };
+        {
+            // A Combined edge or Esc may have cancelled this exact press while
+            // a slow editor was answering. Never announce or start it again.
+            let state = self.state.read().expect("backend state lock poisoned");
+            if let Err(error) = ensure_running(&state) {
+                self.voice_sessions.release(session_id);
+                return Err(error);
+            }
+            if state.dictation.session_id != Some(session_id)
+                || state.dictation.phase != DictationPhase::Starting
+            {
+                self.voice_sessions.release(session_id);
+                return Err(VoiceCaptureLifecycle::cancelled_error());
+            }
             self.events.publish(
                 Some(session_id),
                 BackendEventKind::DictationStateChanged(state.dictation.clone()),
@@ -9666,7 +9714,7 @@ impl OpenLessBackend {
             .map(|_| capture_generation.expect("capture key was checked"));
         Ok(DictationReservation {
             session_id,
-            resources: starting_resources,
+            resources,
             inserter,
             insertion_preferences,
             capture_generation,
