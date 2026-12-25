@@ -1775,6 +1775,8 @@
       "echoCancellationDesc": "Utilise la lecture locale comme référence pour réduire l’écho. S’applique au prochain enregistrement.",
       "audioEnhancementLabel": "Amélioration de la voix",
       "audioEnhancementDesc": "Réduit le bruit de fond et ajuste automatiquement le volume. S’applique au prochain enregistrement.",
+      "stripTrailingPunctuationLabel": "Supprimer la ponctuation finale",
+      "stripTrailingPunctuationDesc": "Seule la ponctuation à la fin du texte est supprimée. Celle des phrases précédentes est conservée.",
       "muteDuringRecordingLabel": "Couper le son pendant l’enregistrement",
       "muteDuringRecordingDesc": "Coupe temporairement le son système pendant la saisie vocale pour éviter l’écho des haut-parleurs.",
       "audioCueLabel": "Son de début d’enregistrement",

@@ -352,6 +352,14 @@ LRESULT OpenLessTextService::AcceptSubmit(const COPYDATASTRUCT *copy_data, OpenL
     return kStatusBadRequest;
   }
 
+  // Keep the latest result queryable if the sender repeats a submit after completion.
+  // Legacy senders have no process instance ID, so only coalesce in-flight requests.
+  if (token == submit_token_ && composition_process_id == submit_composition_process_id_ &&
+      (composition_process_id != 0 || submit_status_ == kStatusAccepted ||
+       submit_status_ == kStatusPending)) {
+    return kStatusAccepted;
+  }
+
   CancelPendingSubmit();
 
   const size_t text_bytes = copy_data->cbData - text_offset;
@@ -363,7 +371,7 @@ LRESULT OpenLessTextService::AcceptSubmit(const COPYDATASTRUCT *copy_data, OpenL
   submit_composition_process_id_ = composition_process_id;
   submit_target_window_ = target_window;
   submit_op_ = op;
-  submit_status_ = kStatusPending;
+  submit_status_ = kStatusAccepted;
 
   // The sender's SendMessage can be dispatched while the host is in the middle
   // of something else. Commit from a posted message instead, so the edit
@@ -403,13 +411,15 @@ LRESULT OpenLessTextService::QuerySubmit(const COPYDATASTRUCT *copy_data) {
                                        update_failed_before_composition ? false : dispatched);
     async_edit_.reset();
   }
-  return submit_status_;
+  // Queued and running edits are both pending on the wire.
+  return submit_status_ == kStatusAccepted ? kStatusPending : submit_status_;
 }
 
 void OpenLessTextService::RunPendingSubmit(uint32_t token) {
-  if (token != submit_token_ || submit_status_ != kStatusPending || async_edit_) {
+  if (token != submit_token_ || submit_status_ != kStatusAccepted) {
     return; // Superseded, cancelled, or already running.
   }
+  submit_status_ = kStatusPending; // Claim the posted request before any reentrant TSF calls.
 
   std::shared_ptr<OpenLessAsyncEditState> async_edit;
   bool dispatched = false;
@@ -601,10 +611,12 @@ HRESULT OpenLessTextService::CommitTextOnOwnerThread(
                                            &edit_result);
   session->Release();
 
+  // DoEditSession may already have changed the document even if TSF reports
+  // TF_E_SYNCHRONOUS. Only retry a lock refusal that preceded the callback.
+  *dispatched = sync_state->started;
   const bool synchronous_rejected =
       hr == TF_E_SYNCHRONOUS || (SUCCEEDED(hr) && edit_result == TF_E_SYNCHRONOUS);
-  if (!synchronous_rejected) {
-    *dispatched = sync_state->started;
+  if (*dispatched || !synchronous_rejected) {
     context->Release();
     if (FAILED(hr)) {
       return hr;

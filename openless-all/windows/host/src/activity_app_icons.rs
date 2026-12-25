@@ -107,7 +107,12 @@ mod windows {
         Some(png)
     }
 
-    pub(crate) fn app_for_pid(pid: u32) -> Option<openless_core::app_style_routing::InputApp> {
+    pub(crate) struct WindowsApp {
+        pub(crate) input: openless_core::app_style_routing::InputApp,
+        pub(crate) path: PathBuf,
+    }
+
+    pub(crate) fn app_for_pid(pid: u32) -> Option<WindowsApp> {
         let path = process_path(pid)?;
         let name = path.file_stem()?.to_str()?.to_string();
         let id = format!(
@@ -120,6 +125,7 @@ mod windows {
             if !sources.contains_key(&id) && sources.len() < 512 {
                 sources.entry(name.clone()).or_insert_with(|| path.clone());
                 sources.insert(id.clone(), path.clone());
+                let path = path.clone();
                 let name = name.clone();
                 let id = id.clone();
                 crate::desktop_host::runtime::spawn_blocking(move || {
@@ -133,7 +139,10 @@ mod windows {
                 });
             }
         }
-        Some(openless_core::app_style_routing::InputApp { id, name })
+        Some(WindowsApp {
+            input: openless_core::app_style_routing::InputApp { id, name },
+            path,
+        })
     }
 
     pub(crate) async fn icons(names: Vec<String>) -> BTreeMap<String, String> {
@@ -168,4 +177,4 @@ mod windows {
     }
 }
 
-pub(crate) use windows::{app_for_pid, icons as windows_icons};
+pub(crate) use windows::{app_for_pid, icons as windows_icons, WindowsApp};

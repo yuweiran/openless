@@ -63,92 +63,213 @@ impl Drop for AudioMuteGuard {
             return;
         }
         self.active = false;
-        let guard = {
-            let mut controller = mute_controller()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            controller.release()
-        };
-        if let Some(guard) = guard {
+        // A new recording must see the restored state, not our temporary mute.
+        let mut controller = mute_controller()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(guard) = controller.release() {
             guard.restore();
         }
     }
 }
 
 mod platform {
-    use windows::Win32::Foundation::{BOOL, RPC_E_CHANGED_MODE};
+    use windows::core::{Result as WinResult, HSTRING};
+    use windows::Win32::Foundation::{E_POINTER, RPC_E_CHANGED_MODE};
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
-        eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+        eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED,
     };
 
+    // Only owned IDs can cross apartments. Never unmute an endpoint we didn't mute.
     pub struct PlatformMuteGuard {
-        was_muted: bool,
+        changed: Vec<HSTRING>,
+    }
+
+    trait Volume {
+        fn muted(&self) -> WinResult<bool>;
+        fn set_muted(&self, muted: bool) -> WinResult<()>;
+    }
+
+    impl Volume for IAudioEndpointVolume {
+        fn muted(&self) -> WinResult<bool> {
+            unsafe { self.GetMute().map(|value| value.as_bool()) }
+        }
+
+        fn set_muted(&self, muted: bool) -> WinResult<()> {
+            unsafe { self.SetMute(muted, std::ptr::null()) }
+        }
     }
 
     pub fn activate() -> Result<PlatformMuteGuard, String> {
-        let was_muted = endpoint_muted()?;
-        if !was_muted {
-            set_endpoint_muted(true)?;
-        }
-        Ok(PlatformMuteGuard { was_muted })
+        with_enumerator(|enumerator| unsafe {
+            // Meeting apps may route to a different device than the default speakers.
+            let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            PlatformMuteGuard::mute_all((0..devices.GetCount()?).map(|index| {
+                let device = devices.Item(index)?;
+                let raw = device.GetId()?;
+                if raw.is_null() {
+                    return Err(E_POINTER.into());
+                }
+                // GetId uses the COM task allocator. Free it even if the copy fails.
+                let id = raw.to_hstring();
+                CoTaskMemFree(Some(raw.as_ptr().cast()));
+                let id = id?;
+                let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+                Ok((id, endpoint))
+            }))
+        })
+        .map_err(|error| format!("mute playback devices: {error}"))
     }
 
     impl PlatformMuteGuard {
+        fn mute_all<V: Volume>(
+            devices: impl Iterator<Item = WinResult<(HSTRING, V)>>,
+        ) -> WinResult<Self> {
+            let mut changed = Vec::with_capacity(devices.size_hint().0);
+            for device in devices {
+                let result = device.and_then(|(id, volume)| {
+                    if !volume.muted()? {
+                        volume.set_muted(true)?;
+                        changed.push((id, volume));
+                    }
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    // The device that failed may be the conference speaker.
+                    // Roll back before reporting failure to the capture adapter.
+                    for (_, volume) in changed {
+                        if let Err(err) = volume.set_muted(false) {
+                            log::warn!("[audio-mute] rollback playback device failed: {err}");
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+            Ok(Self {
+                changed: changed.into_iter().map(|(id, _)| id).collect(),
+            })
+        }
+
         pub fn restore(self) {
-            if let Err(err) = set_endpoint_muted(self.was_muted) {
-                log::warn!("[audio-mute] restore endpoint mute failed: {err}");
+            if self.changed.is_empty() {
+                return;
+            }
+            if let Err(error) = with_enumerator(|enumerator| {
+                self.restore_with(|id| unsafe {
+                    enumerator
+                        .GetDevice(id)?
+                        .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                });
+                Ok(())
+            }) {
+                log::warn!("[audio-mute] cannot reopen playback devices: {error}");
+            }
+        }
+
+        fn restore_with<V: Volume>(self, mut open: impl FnMut(&HSTRING) -> WinResult<V>) {
+            for id in &self.changed {
+                if let Err(error) = open(id).and_then(|volume| volume.set_muted(false)) {
+                    log::warn!("[audio-mute] restore playback device failed: {error}");
+                }
             }
         }
     }
 
-    fn endpoint_muted() -> Result<bool, String> {
-        with_endpoint_volume(|endpoint| unsafe {
-            let muted = endpoint
-                .GetMute()
-                .map_err(|e| format!("read endpoint mute state failed: {e}"))?;
-            Ok(muted.as_bool())
-        })
+    fn with_enumerator<T>(f: impl FnOnce(&IMMDeviceEnumerator) -> WinResult<T>) -> WinResult<T> {
+        struct Apartment(bool);
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr != RPC_E_CHANGED_MODE {
+            hr.ok()?;
+        }
+        let _apartment = Apartment(hr.is_ok());
+        let enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+        f(&enumerator)
     }
 
-    fn set_endpoint_muted(muted: bool) -> Result<(), String> {
-        with_endpoint_volume(|endpoint| unsafe {
-            endpoint
-                .SetMute(BOOL(muted as i32), std::ptr::null())
-                .map_err(|e| format!("set endpoint mute failed: {e}"))
-        })
-    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+        use windows::Win32::Foundation::E_FAIL;
 
-    fn with_endpoint_volume<T>(
-        f: impl FnOnce(&IAudioEndpointVolume) -> Result<T, String>,
-    ) -> Result<T, String> {
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let uninit_com = hr.is_ok();
-            if !hr.is_ok() && hr != RPC_E_CHANGED_MODE {
-                return Err(format!("CoInitializeEx failed: {hr:?}"));
+        struct MockVolume {
+            muted: Cell<bool>,
+            writable: bool,
+        }
+
+        impl Volume for &MockVolume {
+            fn muted(&self) -> WinResult<bool> {
+                Ok(self.muted.get())
             }
 
-            let result = (|| {
-                let enumerator: IMMDeviceEnumerator =
-                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                        .map_err(|e| format!("create audio device enumerator failed: {e}"))?;
-                let device = enumerator
-                    .GetDefaultAudioEndpoint(eRender, eConsole)
-                    .map_err(|e| format!("get default render endpoint failed: {e}"))?;
-                let endpoint: IAudioEndpointVolume = device
-                    .Activate(CLSCTX_ALL, None)
-                    .map_err(|e| format!("activate endpoint volume failed: {e}"))?;
-                f(&endpoint)
-            })();
-
-            if uninit_com {
-                CoUninitialize();
+            fn set_muted(&self, muted: bool) -> WinResult<()> {
+                if !self.writable {
+                    return Err(E_FAIL.into());
+                }
+                assert_ne!(self.muted.replace(muted), muted);
+                Ok(())
             }
-            result
+        }
+
+        #[test]
+        fn mute_all_outputs_and_restore_only_successful_changes_by_id() {
+            let output = |muted, writable| MockVolume {
+                muted: Cell::new(muted),
+                writable,
+            };
+            let speakers = output(false, true);
+            let headset = output(false, true);
+            let silent = output(true, true);
+            let unplugged = output(false, true);
+            let guard = PlatformMuteGuard::mute_all(
+                [
+                    Ok(("speakers".into(), &speakers)),
+                    Ok(("silent".into(), &silent)),
+                    Ok(("usb".into(), &unplugged)),
+                    Ok(("headset".into(), &headset)),
+                ]
+                .into_iter(),
+            )
+            .unwrap();
+            assert!(speakers.muted.get() && headset.muted.get() && silent.muted.get());
+            assert!(unplugged.muted.get());
+            guard.restore_with(|id| match id.to_string_lossy().as_str() {
+                "speakers" => Ok(&speakers),
+                "usb" => Err(E_FAIL.into()), // unplugged during recording
+                "headset" => Ok(&headset),
+                _ => panic!("attempted to unmute an unchanged device"),
+            });
+            assert!(!speakers.muted.get() && !headset.muted.get() && silent.muted.get());
+        }
+
+        #[test]
+        fn failed_conference_output_rolls_back_other_outputs() {
+            let speakers = MockVolume {
+                muted: Cell::new(false),
+                writable: true,
+            };
+            let failed = MockVolume {
+                muted: Cell::new(false),
+                writable: false,
+            };
+            let devices = [
+                Ok(("speakers".into(), &speakers)),
+                Ok(("failed".into(), &failed)),
+            ];
+            assert!(PlatformMuteGuard::mute_all(devices.into_iter()).is_err());
+            assert!(!speakers.muted.get() && !failed.muted.get());
         }
     }
 }

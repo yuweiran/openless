@@ -290,6 +290,11 @@ impl Default for DictationContext {
 }
 
 impl DictationContext {
+    pub(crate) fn strips_trailing_punctuation(&self) -> bool {
+        self.output_target == DictationOutputTarget::ForegroundApp
+            && self.insertion.strip_trailing_punctuation
+    }
+
     pub(crate) fn captured_front_app(&self) -> crate::shared_types::FrontApp {
         if let Some(app) = &self.input_app {
             return crate::shared_types::FrontApp {

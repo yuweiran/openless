@@ -348,6 +348,13 @@ pub const PREFERENCE_FIELDS: &[PreferenceField] = &[
         reason: "device_bound",
     },
     PreferenceField {
+        rust_name: "strip_trailing_punctuation",
+        key: "stripTrailingPunctuation",
+        class: PreferenceClass::Excluded,
+        shape: PreferenceShape::Boolean,
+        reason: "local_insertion_setting",
+    },
+    PreferenceField {
         rust_name: "allow_non_tsf_insertion_fallback",
         key: "allowNonTsfInsertionFallback",
         class: PreferenceClass::DeviceProfile,

@@ -230,7 +230,7 @@ struct NativeActiveRecording {
     backend: BackendSlot,
     reconfigure_voice_activation: bool,
     archive: Option<Arc<NativeRecordingArchive>>,
-    _mute: Option<crate::audio_mute::AudioMuteGuard>,
+    mute: Option<crate::audio_mute::AudioMuteGuard>,
 }
 
 impl PendingAudioCapture for NativePendingAudioCapture {
@@ -284,6 +284,20 @@ impl PendingAudioCapture for NativePendingAudioCapture {
             let warm_hub_for_join = Arc::clone(&warm_hub);
             let backend_for_recording = Arc::clone(&backend);
             let joined = runtime::spawn_blocking(move || {
+                let (archive_path, mute) = prepare_recording_options(
+                    archive_path,
+                    recording_plan.mute_during_recording,
+                    crate::audio_mute::AudioMuteGuard::activate,
+                )?;
+                // A hotkey may still turn into a shortcut chord while capture is
+                // provisional. Only mute on commit, then exclude all earlier audio.
+                if mute.is_some() {
+                    let muted_at = Instant::now();
+                    match &staged {
+                        NativeStagedCapture::Cold(capture) => capture.begin_muted_capture(muted_at),
+                        NativeStagedCapture::Warm(capture) => capture.begin_muted_capture(muted_at),
+                    }
+                }
                 let reference_lease = backend_for_recording
                     .lock()
                     .as_ref()
@@ -297,13 +311,6 @@ impl PendingAudioCapture for NativePendingAudioCapture {
                     })
                     .and_then(|backend| crate::dictation_references::start(session_id, &backend));
                 let mut cold_capture_reservation = cold_capture_reservation;
-                let archive_path = archive_path
-                    .map_err(|error| {
-                        log::warn!("[recordings] archive unavailable; capture continues: {error}")
-                    })
-                    .ok()
-                    .flatten();
-
                 let archive_lease = archive_path
                     .as_deref()
                     .map(crate::persistence::acquire_recording_archive_lease);
@@ -345,18 +352,6 @@ impl PendingAudioCapture for NativePendingAudioCapture {
                 });
                 let consumer: Arc<dyn NativeAudioConsumer> =
                     Arc::new(AudioConsumerBridge { inner: consumer });
-                let mute = recording_plan
-                    .mute_during_recording
-                    .then(crate::audio_mute::AudioMuteGuard::activate)
-                    .and_then(|result| {
-                        result
-                            .map_err(|error| {
-                                log::warn!(
-                                    "[audio-mute] failed to mute output; capture continues: {error}"
-                                )
-                            })
-                            .ok()
-                    });
                 let committed = {
                     let commit = || {
                         staged
@@ -494,7 +489,7 @@ impl PendingAudioCapture for NativePendingAudioCapture {
                             lease,
                         ))
                     }),
-                    _mute: mute,
+                    mute,
                 }) as Box<dyn ActiveRecording>;
                 Ok((recording, runtime_errors))
             });
@@ -834,6 +829,7 @@ impl ActiveRecording for NativeActiveRecording {
             );
             let recorder = self.recorder.take();
             let warm_capture = self.warm_capture.take();
+            let mute = self.mute.take();
             let archive = self.archive.clone();
             let cold_capture_hub = self.cold_capture_hub.take();
             let resume_warm_hub = self.resume_warm_hub.take();
@@ -854,6 +850,7 @@ impl ActiveRecording for NativeActiveRecording {
                 if let Some(warm_capture) = warm_capture {
                     warm_capture.stop();
                 }
+                drop(mute);
                 if let Some(archive) = archive {
                     archive.invalidate_if_empty();
                 }
@@ -903,19 +900,36 @@ fn prepare_recording_options<M>(
     archive_path: Result<Option<PathBuf>, impl std::fmt::Display>,
     mute_enabled: bool,
     activate_mute: impl FnOnce() -> Result<M, String>,
-) -> (Option<PathBuf>, Option<M>) {
+) -> Result<(Option<PathBuf>, Option<M>), BackendError> {
     let archive_path = archive_path
         .map_err(|error| log::warn!("[recordings] archive unavailable; capture continues: {error}"))
         .ok()
         .flatten();
-    let mute = mute_enabled.then(activate_mute).and_then(|result| {
-        result
-            .map_err(|error| {
-                log::warn!("[audio-mute] failed to mute output; capture continues: {error}")
-            })
-            .ok()
-    });
-    (archive_path, mute)
+    let mute = match mute_enabled.then(activate_mute).transpose() {
+        Ok(mute) => mute,
+        Err(error) if cfg!(windows) => {
+            log::warn!("[audio-mute] cannot mute all playback devices: {error}");
+            return Err(BackendError::new(
+                BackendErrorCode::Platform,
+                "无法静音所有播放设备，已取消录音。请检查扬声器连接后重试。",
+            ));
+        }
+        Err(error) => {
+            log::warn!("[audio-mute] failed to mute output; capture continues: {error}");
+            None
+        }
+    };
+    Ok((archive_path, mute))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn recording_requires_muted_outputs_only_when_requested() {
+    let options = || Ok::<Option<PathBuf>, String>(None);
+    let no_mute = prepare_recording_options::<()>(options(), false, || panic!("unexpected mute"));
+    assert!(no_mute.unwrap().1.is_none());
+    let failure = prepare_recording_options::<()>(options(), true, || Err("unavailable".into()));
+    assert_eq!(failure.unwrap_err().code, BackendErrorCode::Platform);
 }
 
 impl NativeAudioRecorder {
@@ -1062,7 +1076,8 @@ impl AudioRecorder for NativeAudioRecorder {
                     archive_path,
                     recording_plan.mute_during_recording,
                     crate::audio_mute::AudioMuteGuard::activate,
-                );
+                )
+                .inspect_err(|_| release_cold_capture_and_resume(&worker_resume_warm_hub))?;
                 let archive_lease = archive_path
                     .as_deref()
                     .map(crate::persistence::acquire_recording_archive_lease);
@@ -1169,7 +1184,7 @@ impl AudioRecorder for NativeAudioRecorder {
                             lease,
                         ))
                     }),
-                    _mute: mute,
+                    mute,
                 }) as Box<dyn ActiveRecording>;
                 Ok((recording, runtime_errors))
             })

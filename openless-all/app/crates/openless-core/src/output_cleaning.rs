@@ -2,6 +2,40 @@
 
 use std::borrow::Cow;
 
+pub(crate) fn is_dictation_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '。' | '！' | '？' | '，' | '、' | '；' | '：' | '…' | '．'
+            | '.' | '!' | '?' | ',' | ';' | ':'
+    )
+}
+
+/// Trim only the end of a complete dictation. Keep literal symbols and
+/// common command/code endings used in editors.
+pub(crate) fn strip_trailing_punctuation(text: &mut String) {
+    let trimmed = text.trim_end();
+    let body = trimmed.trim_end_matches(is_dictation_punctuation);
+    let suffix = &trimmed[body.len()..];
+    if suffix.is_empty() || body.trim().is_empty() {
+        return;
+    }
+
+    // A Chinese sentence mark can follow a literal token, e.g. "git add .。".
+    let literal = suffix.trim_end_matches(|c: char| !c.is_ascii());
+    let line = body.lines().next_back().unwrap_or_default();
+    let token = line.split_whitespace().next_back().unwrap_or_default();
+    if (matches!(literal, "." | "..") && body.ends_with([' ', '\t', '/', '\\']))
+        || (literal == "." && token.contains('.') && is_abbreviation(line))
+        || literal.starts_with("::")
+        || (literal.starts_with(';') && (line.contains('=') || body.ends_with([')', ']', '}'])))
+        || (!literal.is_empty() && token.contains("://"))
+    {
+        text.truncate(body.len() + literal.len());
+        return;
+    }
+    text.truncate(body.trim_end().len());
+}
+
 pub fn clean_polish_output(content: &str) -> String {
     let without_thinking = strip_thinking_blocks(content);
     let trimmed = without_thinking.trim();
@@ -917,6 +951,38 @@ fn strip_leading_boilerplate(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_trailing_punctuation_only_changes_the_end_of_the_whole_dictation() {
+        for (input, expected) in [
+            ("好像没什么用啊。", "好像没什么用啊"),
+            ("没事，继续。\n然后呢？！  \r\n", "没事，继续。\n然后呢"),
+            ("看一下 main.rs，版本 2.0.5.", "看一下 main.rs，版本 2.0.5"),
+            ("Hello, world...", "Hello, world"),
+            ("已经好了，", "已经好了"),
+            ("git add .。", "git add ."),
+            ("run();。", "run();"),
+            ("请运行 `git add .`。", "请运行 `git add .`"),
+            ("先检查一下……", "先检查一下"),
+        ] {
+            let mut output = input.to_owned();
+            strip_trailing_punctuation(&mut output);
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn strip_trailing_punctuation_keeps_literal_and_technical_endings() {
+        for input in [
+            "", "  ", "？！", "…", "git add .", "cd ..", "dir/.", "std::",
+            "run();", "let x = 0;", "https://example.com/q?", "in the U.S.",
+            "file.rs", "C++", "他说“可以。”", "`a.b?`",
+        ] {
+            let mut output = input.to_owned();
+            strip_trailing_punctuation(&mut output);
+            assert_eq!(output, input);
+        }
+    }
 
     #[test]
     fn clean_polish_output_strips_think_tag_block() {

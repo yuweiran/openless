@@ -1775,6 +1775,8 @@
       "echoCancellationDesc": "기기의 재생음을 참고해 녹음의 에코를 줄입니다. 다음 녹음부터 적용됩니다.",
       "audioEnhancementLabel": "음성 향상",
       "audioEnhancementDesc": "배경 소음을 줄이고 음량을 자동 조절합니다. 다음 녹음부터 적용됩니다.",
+      "stripTrailingPunctuationLabel": "끝 문장 부호 제거",
+      "stripTrailingPunctuationDesc": "전체 텍스트 끝에 있는 마침표, 물음표 등의 문장 부호만 지우고 중간의 문장 부호는 유지합니다.",
       "muteDuringRecordingLabel": "녹음 중 음소거",
       "muteDuringRecordingDesc": "녹음 중 시스템 출력을 일시적으로 음소거하여 스피커 에코를 방지합니다.",
       "audioCueLabel": "녹음 시작음",

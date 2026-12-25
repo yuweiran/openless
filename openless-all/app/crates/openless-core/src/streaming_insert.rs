@@ -60,7 +60,21 @@ impl StreamingInsertState {
     /// cannot turn indentation into separate synthetic Space keystrokes.
     /// Final reconciliation writes any remaining suffix, even if it is all spaces.
     pub fn take_ready_prefix(&mut self) -> String {
-        let end = self.pending.trim_end_matches(' ').len();
+        self.take_ready_dictation_prefix(false)
+    }
+
+    /// A trailing mark may become an internal one on the next delta. Hold it
+    /// until more words arrive or the complete, cleaned result is reconciled.
+    pub(crate) fn take_ready_dictation_prefix(&mut self, strip_punctuation: bool) -> String {
+        let end = if strip_punctuation {
+            self.pending
+                .trim_end_matches(|c: char| {
+                    c.is_whitespace() || crate::output_cleaning::is_dictation_punctuation(c)
+                })
+                .len()
+        } else {
+            self.pending.trim_end_matches(' ').len()
+        };
         let suffix = self.pending.split_off(end);
         std::mem::replace(&mut self.pending, suffix)
     }
@@ -264,6 +278,29 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn streaming_holds_punctuation_until_it_becomes_internal_or_final() {
+        let mut stream = StreamingInsertState::default();
+        stream.push_delta(0, "你好，");
+        let first = stream.take_ready_dictation_prefix(true);
+        assert_eq!(first, "你好");
+        stream.typed_text.push_str(&first);
+        stream.push_delta(3, " ");
+        assert!(stream.take_ready_dictation_prefix(true).is_empty());
+        stream.push_delta(4, "世界！\n");
+        let second = stream.take_ready_dictation_prefix(true);
+        assert_eq!(second, "， 世界");
+        stream.typed_text.push_str(&second);
+        assert_eq!(
+            stream.reconcile_final("你好， 世界"),
+            FinalReconciliation::Complete
+        );
+        assert_eq!(
+            stream.reconcile_final("你好， 世界！"),
+            FinalReconciliation::WriteTail("！".into())
+        );
+    }
     use crate::shared_types::MacosNewlineMode;
 
     #[test]

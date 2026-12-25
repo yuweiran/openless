@@ -12,6 +12,7 @@ pub(crate) struct SelectionInsertionTarget {
     windows: Option<WindowsSelectionTarget>,
     windows_app: Option<openless_core::app_style_routing::InputApp>,
     pub(crate) wecom_web: bool,
+    pub(crate) codex_desktop: bool,
     captured_via_clipboard: bool,
     read_only_target: bool,
 }
@@ -124,7 +125,8 @@ fn capture_window_target() -> SelectionInsertionTarget {
     );
     SelectionInsertionTarget {
         windows,
-        windows_app,
+        codex_desktop: windows_app.as_ref().is_some_and(|app| is_codex_desktop(&app.path)),
+        windows_app: windows_app.map(|app| app.input),
         ..Default::default()
     }
 }
@@ -148,6 +150,23 @@ fn is_wecom_web(focused: Option<&str>, foreground: Option<&str>) -> bool {
         .any(|name| name.eq_ignore_ascii_case("WXWorkWeb"))
 }
 
+fn is_codex_desktop(path: &std::path::Path) -> bool {
+    let Some(exe) = path.file_name() else {
+        return false;
+    };
+    // The packaged Codex editor can use ChatGPT.exe. Match its package as
+    // well so an independent ChatGPT installation keeps its normal policy.
+    const PACKAGE: &str = "OpenAI.Codex_";
+    exe.eq_ignore_ascii_case("Codex.exe")
+        || (exe.eq_ignore_ascii_case("ChatGPT.exe")
+            && path.ancestors().skip(1).take(2).any(|dir| {
+                dir.file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.get(..PACKAGE.len()))
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PACKAGE))
+            }))
+}
+
 pub(crate) fn capture_dictation_window() -> SelectionInsertionTarget {
     let mut target = capture_window_target();
     let foreground = target
@@ -156,8 +175,9 @@ pub(crate) fn capture_dictation_window() -> SelectionInsertionTarget {
         .and_then(|window| crate::activity_app_icons::app_for_pid(window.foreground_process_id));
     target.wecom_web = is_wecom_web(
         target.windows_app.as_ref().map(|app| app.name.as_str()),
-        foreground.as_ref().map(|app| app.name.as_str()),
+        foreground.as_ref().map(|app| app.input.name.as_str()),
     );
+    target.codex_desktop |= foreground.as_ref().is_some_and(|app| is_codex_desktop(&app.path));
     target
 }
 
@@ -846,7 +866,7 @@ pub(crate) fn ime_target_for_selection(
 
 fn windows_app_for_window(
     hwnd: windows::Win32::Foundation::HWND,
-) -> Option<openless_core::app_style_routing::InputApp> {
+) -> Option<crate::activity_app_icons::WindowsApp> {
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
     if hwnd.0.is_null() {
@@ -860,7 +880,7 @@ fn windows_app_for_window(
 pub(crate) fn current_front_app_parts() -> (Option<String>, Option<String>) {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     (
-        windows_app_for_window(unsafe { GetForegroundWindow() }).map(|app| app.name),
+        windows_app_for_window(unsafe { GetForegroundWindow() }).map(|app| app.input.name),
         None,
     )
 }
@@ -877,6 +897,24 @@ pub(crate) fn current_front_app() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_desktop_recognizes_its_package_without_matching_other_chat_clients() {
+        use std::path::Path;
+        assert!(is_codex_desktop(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__test\app\ChatGPT.exe"
+        )));
+        assert!(is_codex_desktop(Path::new(r"C:\Apps\Codex\CODEX.exe")));
+        for other in [
+            r"C:\Apps\ChatGPT.exe",
+            r"C:\WindowsApps\OpenAI.ChatGPT_1.0.0.0_x64__test\app\ChatGPT.exe",
+            r"C:\WindowsApps\OpenAI.Codex_1.0.0.0_x64__test\app\helper.exe",
+            r"C:\Apps\CodexHelper.exe",
+            r"C:\Apps\Code.exe",
+        ] {
+            assert!(!is_codex_desktop(Path::new(other)), "{other}");
+        }
+    }
 
     #[test]
     fn wecom_web_is_identified_by_the_editor_process_on_either_side_of_focus() {

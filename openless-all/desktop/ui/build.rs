@@ -136,6 +136,10 @@ fn settings(out: &Path, catalogs: &[Catalog], os: &str) {
         if item["id"] == "" {
             keys.push(format!("modal.searchKeywords.{section}"));
         }
+        if item["id"] == "recording" && os == "windows" {
+            keys.push("settings.recording.stripTrailingPunctuationLabel".into());
+            keys.push("settings.recording.stripTrailingPunctuationDesc".into());
+        }
         if item["id"] == "capsule" {
             keys.push("settings.recording.capsuleTranscriptLabel".into());
             keys.push("settings.recording.capsuleTranscriptStyleLabel".into());

@@ -1775,6 +1775,8 @@
       "echoCancellationDesc": "使用本機播放參考，抑制錄音中的系統聲音回聲。下次錄音生效。",
       "audioEnhancementLabel": "語音增強",
       "audioEnhancementDesc": "降低背景噪音，並自動調整音量。下次錄音生效。",
+      "stripTrailingPunctuationLabel": "移除結尾標點",
+      "stripTrailingPunctuationDesc": "只移除整段文字結尾的句號、問號等標點，保留中間的標點。",
       "muteDuringRecordingLabel": "錄音時靜音",
       "muteDuringRecordingDesc": "錄音期間臨時靜音系統輸出，避免揚聲器迴音。",
       "audioCueLabel": "錄音提示音",

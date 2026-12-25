@@ -1775,6 +1775,8 @@
       "echoCancellationDesc": "本機の再生音を参照して録音のエコーを抑えます。次の録音から適用します。",
       "audioEnhancementLabel": "音声強調",
       "audioEnhancementDesc": "背景ノイズを減らし、音量を自動調整します。次の録音から適用します。",
+      "stripTrailingPunctuationLabel": "末尾の句読点を削除",
+      "stripTrailingPunctuationDesc": "テキスト全体の末尾にある句点や疑問符などだけを削除し、途中の句読点は残します。",
       "muteDuringRecordingLabel": "録音中はミュート",
       "muteDuringRecordingDesc": "録音中にシステム出力を一時的にミュートし、スピーカーのエコーを防ぎます。",
       "audioCueLabel": "録音開始音",

@@ -90,6 +90,9 @@ See also <https://openless.top/en/docs/voice-input/> for live examples and polis
 
 ### Recording & Continuous Dictation
 
+- **Dictating or translating during a call on Windows** — Select a physical microphone under **Settings → General → Microphone and recording** and turn on **Mute while recording**. Wait for playback to stop before speaking. OpenLess mutes the playback devices active at the start of recording and restores their previous state when you stop or cancel. If muting fails, the recording is canceled. The microphone can still pick up people in the room.
+- **Dictating in Codex for Windows** — With TSF selected and **Allow non-TSF fallback** enabled, OpenLess pastes the final text once via the clipboard after recording ends. This prevents a second insertion of the same result. Turn off that option to keep using TSF exclusively. Two separate recordings can still insert identical text.
+- **Remove trailing punctuation** is on by default on Windows. You can change it under **Settings → General → Microphone and recording**. It removes punctuation at the end of a dictation or translation when inserting text into an app. It preserves the original transcript, punctuation between sentences and common command endings like `git add .`.
 - **Start / Stop**: Press the global hotkey (defaults: macOS right Option, Windows right Control; Linux via `fcitx5`; mobile via app or keyboard). Both **toggle** and **push-to-talk** modes are supported, plus `MediaPlayPause` for wired headset buttons.
 - **Continuous background dictation**: As soon as you stop recording one segment, it moves to an asynchronous background queue while freezing its target app and cursor context — you can start the next segment immediately, and finished results are inserted in order.
 - **Cancel**: Press `Esc` at any time (recording, polishing, or insertion) to discard the current segment cleanly.

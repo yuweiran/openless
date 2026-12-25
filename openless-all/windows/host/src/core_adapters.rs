@@ -1865,10 +1865,13 @@ struct FrozenNativeInsertionParams {
 impl FrozenNativeInsertionParams {
     fn delivery_mode(
         &self,
-        wecom_web: bool,
+        target: &crate::selection::SelectionInsertionTarget,
     ) -> Result<openless_core::shared_types::WindowsInsertionMode, BackendError> {
         use openless_core::shared_types::WindowsInsertionMode;
-        if wecom_web && self.windows_insertion_mode == WindowsInsertionMode::Tsf {
+        if self.windows_insertion_mode != WindowsInsertionMode::Tsf {
+            return Ok(self.windows_insertion_mode);
+        }
+        if target.wecom_web {
             // WXWorkWeb can stop responding to synchronous IME probes. Avoid both
             // the probe retry loop and the per-character fallback for this host.
             if !self.allow_non_tsf_fallback {
@@ -1879,7 +1882,25 @@ impl FrozenNativeInsertionParams {
             }
             return Ok(WindowsInsertionMode::Paste);
         }
-        Ok(self.windows_insertion_mode)
+        // Use one guarded paste in Codex. An editor can apply an IME commit
+        // before reporting a failure, so a second insertion could duplicate it.
+        if target.codex_desktop && self.allow_non_tsf_fallback {
+            return Ok(WindowsInsertionMode::Paste);
+        }
+        Ok(WindowsInsertionMode::Tsf)
+    }
+
+    fn allows_composition(
+        &self,
+        target: Option<&crate::selection::SelectionInsertionTarget>,
+    ) -> bool {
+        use openless_core::shared_types::WindowsInsertionMode;
+        self.windows_composition_input
+            && !self.insert_at_current_cursor
+            && self.windows_insertion_mode == WindowsInsertionMode::Tsf
+            && target.is_none_or(|target| {
+                matches!(self.delivery_mode(target), Ok(WindowsInsertionMode::Tsf))
+            })
     }
 
     fn retains_cleanup_on_terminal_error(&self) -> bool {
@@ -2100,19 +2121,87 @@ mod frozen_native_insertion_tests {
 
         let mut params = FrozenNativeInsertionParams::from_preferences(&prefs, None);
         assert_eq!(
-            params.delivery_mode(target.wecom_web).unwrap(),
+            params.delivery_mode(&target).unwrap(),
             WindowsInsertionMode::Paste
         );
         params.allow_non_tsf_fallback = false;
         assert_eq!(
-            params.delivery_mode(target.wecom_web).unwrap_err().code,
+            params.delivery_mode(&target).unwrap_err().code,
             BackendErrorCode::Unsupported
         );
-        assert_eq!(params.delivery_mode(false).unwrap(), WindowsInsertionMode::Tsf);
+        assert_eq!(
+            params.delivery_mode(&Default::default()).unwrap(),
+            WindowsInsertionMode::Tsf
+        );
         for mode in [WindowsInsertionMode::Paste, WindowsInsertionMode::SendInput] {
             params.windows_insertion_mode = mode;
-            assert_eq!(params.delivery_mode(target.wecom_web).unwrap(), mode);
+            assert_eq!(params.delivery_mode(&target).unwrap(), mode);
         }
+    }
+
+    #[test]
+    fn codex_uses_one_final_paste_only_when_fallback_is_enabled() {
+        let mut prefs = crate::types::UserPreferences {
+            windows_insertion_mode: WindowsInsertionMode::Tsf,
+            windows_composition_input: true,
+            allow_non_tsf_insertion_fallback: true,
+            insert_at_current_cursor: false,
+            ..openless_core::UserPreferences::default_for_profile(
+                &crate::build_identity::platform_profile(),
+            )
+        };
+        let mut target = crate::selection::SelectionInsertionTarget::default();
+        target.codex_desktop = true;
+        let mut inserter = NativeTextInserter::new(app_handle_slot(), backend_slot());
+        inserter.insertion_target = Some(target.clone());
+        let policy = inserter.resolve_session_policy(&prefs, Some("ChatGPT"));
+        assert!(!policy.composition_input);
+        assert!(!policy.allow_streaming);
+        let params = FrozenNativeInsertionParams::from_preferences(&prefs, None);
+        assert_eq!(
+            params.delivery_mode(&target).unwrap(),
+            WindowsInsertionMode::Paste
+        );
+        let other = crate::selection::SelectionInsertionTarget::default();
+        assert_eq!(
+            params.delivery_mode(&other).unwrap(),
+            WindowsInsertionMode::Tsf
+        );
+        assert!(params.allows_composition(Some(&other)));
+
+        prefs.allow_non_tsf_insertion_fallback = false;
+        assert!(inserter.resolve_session_policy(&prefs, None).composition_input);
+        let mut strict = FrozenNativeInsertionParams::from_preferences(&prefs, None);
+        assert_eq!(
+            strict.delivery_mode(&target).unwrap(),
+            WindowsInsertionMode::Tsf
+        );
+        for mode in [WindowsInsertionMode::Paste, WindowsInsertionMode::SendInput] {
+            strict.windows_insertion_mode = mode;
+            assert_eq!(strict.delivery_mode(&target).unwrap(), mode);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_delivery_allows_cleanup_but_never_reopens_writing() {
+        let mut context = DictationContext::default();
+        context.insertion.windows_insertion_mode = WindowsInsertionMode::Tsf;
+        context.insertion.allow_non_tsf_fallback = false;
+        context.insertion.insert_at_current_cursor = false;
+        let mut inserter = NativeTextInserter::new(app_handle_slot(), backend_slot());
+        inserter.insertion_target = Some(Default::default());
+        let session = inserter.begin(SessionId::new(), Arc::new(context)).await.unwrap();
+        // The missing target fails without touching the desktop or clipboard.
+        assert!(session.finish("spoken".into()).await.is_err());
+        assert_eq!(
+            session.finish("spoken".into()).await.unwrap_err().code,
+            BackendErrorCode::InvalidState
+        );
+        session.cancel().await.unwrap();
+        assert_eq!(
+            session.finish("spoken".into()).await.unwrap_err().code,
+            BackendErrorCode::InvalidState
+        );
     }
 
     #[tokio::test]
@@ -2144,6 +2233,7 @@ mod frozen_native_insertion_tests {
                 insertion_target: target,
                 frozen_params: FrozenNativeInsertionParams::from_context(&context),
                 finished: Arc::new(AtomicBool::new(false)),
+                cleanup_pending: Arc::new(AtomicBool::new(false)),
                 windows_ime: Arc::new(Default::default()),
                 composition: Arc::new(WindowsComposition::new()),
             };
@@ -2339,38 +2429,15 @@ impl CoreTextInserter for NativeTextInserter {
     fn resolve_session_policy(
         &self,
         preferences: &crate::types::UserPreferences,
-        _front_app: Option<&str>,
+        front_app: Option<&str>,
     ) -> openless_core::InsertionSessionPolicy {
-        {
-            use openless_core::shared_types::WindowsInsertionMode;
-            let mode = self
-                .frozen_params
-                .as_ref()
-                .map_or(preferences.windows_insertion_mode, |params| {
-                    params.windows_insertion_mode
-                });
-            let composition = self
-                .frozen_params
-                .as_ref()
-                .map_or(preferences.windows_composition_input, |params| {
-                    params.windows_composition_input
-                });
-            let insert_at_current_cursor = self
-                .frozen_params
-                .as_ref()
-                .map_or(preferences.insert_at_current_cursor, |params| {
-                    params.insert_at_current_cursor
-                });
-            openless_core::InsertionSessionPolicy {
-                allow_streaming: mode == WindowsInsertionMode::SendInput,
-                composition_input: composition
-                    && mode == WindowsInsertionMode::Tsf
-                    && !self
-                        .insertion_target
-                        .as_ref()
-                        .is_some_and(|target| target.wecom_web)
-                    && !insert_at_current_cursor,
-            }
+        use openless_core::shared_types::WindowsInsertionMode;
+        let params = self.frozen_params.clone().unwrap_or_else(|| {
+            FrozenNativeInsertionParams::from_preferences(preferences, front_app)
+        });
+        openless_core::InsertionSessionPolicy {
+            allow_streaming: params.windows_insertion_mode == WindowsInsertionMode::SendInput,
+            composition_input: params.allows_composition(self.insertion_target.as_ref()),
         }
     }
 
@@ -2433,12 +2500,14 @@ impl CoreTextInserter for NativeTextInserter {
                 insertion_target: Arc::new(crate::selection::DictationTarget::new(insertion_target)),
                 frozen_params,
                 finished: Arc::new(AtomicBool::new(false)),
+                cleanup_pending: Arc::new(AtomicBool::new(false)),
                 windows_ime,
                 composition: Arc::new(WindowsComposition::new()),
             });
             if session.context.insertion.composition_input
-                && !session.frozen_params.insert_at_current_cursor
-                && !session.insertion_target.active().wecom_web
+                && session
+                    .frozen_params
+                    .allows_composition(Some(session.insertion_target.active()))
                 && !crate::dictation_references::active(session_id)
             {
                 log::info!(
@@ -2477,6 +2546,9 @@ struct NativeTextInsertionSession {
     insertion_target: Arc<crate::selection::DictationTarget>,
     frozen_params: FrozenNativeInsertionParams,
     finished: Arc<AtomicBool>,
+    // Once finish starts, the editor may already contain the text. A failure
+    // permits another cleanup attempt, never another write for this session.
+    cleanup_pending: Arc<AtomicBool>,
     windows_ime: Arc<crate::windows_ime_session::WindowsImeSessionController>,
     composition: Arc<WindowsComposition>,
 }
@@ -2680,7 +2752,7 @@ impl NativeTextInsertionSession {
         if self.frozen_params.insert_at_current_cursor
             || self
                 .frozen_params
-                .delivery_mode(self.insertion_target.active().wecom_web)?
+                .delivery_mode(self.insertion_target.active())?
                 != openless_core::shared_types::WindowsInsertionMode::Tsf
         {
             return Err(BackendError::new(
@@ -2944,9 +3016,8 @@ impl NativeTextInsertionSession {
             return Err(error);
         }
         {
-            let wecom_web = destination.wecom_web;
-            let mode = self.frozen_params.delivery_mode(wecom_web)?;
-            if wecom_web {
+            let mode = self.frozen_params.delivery_mode(destination)?;
+            if destination.wecom_web {
                 log::info!("[core-adapter] Windows compatibility mode={mode:?} UIA readback disabled");
             }
             let status = match mode {
@@ -3216,7 +3287,7 @@ impl TextInsertionSession for NativeTextInsertionSession {
                     );
                 }
                 if result.is_err() {
-                    session.finished.store(false, Ordering::Release);
+                    session.cleanup_pending.store(true, Ordering::Release);
                 }
                 result
             }
@@ -3227,7 +3298,9 @@ impl TextInsertionSession for NativeTextInsertionSession {
         let session = self.clone();
         Box::pin(async move {
             {
-                if session.finished.swap(true, Ordering::AcqRel) {
+                if session.finished.swap(true, Ordering::AcqRel)
+                    && !session.cleanup_pending.swap(false, Ordering::AcqRel)
+                {
                     return Ok(());
                 }
                 let result = async {
@@ -3244,7 +3317,7 @@ impl TextInsertionSession for NativeTextInsertionSession {
                 }
                 .await;
                 if result.is_err() {
-                    session.finished.store(false, Ordering::Release);
+                    session.cleanup_pending.store(true, Ordering::Release);
                 }
                 result
             }

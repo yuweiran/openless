@@ -2135,6 +2135,7 @@ struct ActiveTextInsertion {
     platform: Arc<dyn TextInsertionSession>,
     streaming: bool,
     script: crate::shared_types::ChineseScriptPreference,
+    strip_trailing_punctuation: bool,
     save_streamed_text_to_clipboard: bool,
     /// Live ASR partials are shown as an in-place composition in the target.
     composition_input: bool,
@@ -2197,6 +2198,7 @@ impl ActiveTextInsertion {
                     !context.insertion.allow_streaming,
                 ),
             script: context.polish.chinese_script_preference,
+            strip_trailing_punctuation: context.strips_trailing_punctuation(),
             save_streamed_text_to_clipboard: context.insertion.save_streamed_text_to_clipboard,
             composition_input,
             state: Mutex::new(ActiveTextInsertionState::default()),
@@ -2327,10 +2329,11 @@ impl ActiveTextInsertion {
                     self.drained.notify_waiters();
                     return;
                 }
-                let delta = state.stream.take_ready_prefix();
+                let delta = state
+                    .stream
+                    .take_ready_dictation_prefix(self.strip_trailing_punctuation);
                 if delta.is_empty() {
-                    // Whitespace alone waits for another delta, not another timer
-                    // tick. Final reconciliation will flush a trailing suffix.
+                    // Hold the suffix for another delta or final reconciliation.
                     state.scheduled = false;
                     self.drained.notify_waiters();
                     return;
@@ -10832,6 +10835,10 @@ impl OpenLessBackend {
             );
         }
 
+        // Keep the raw transcript and pasted reference materials unchanged.
+        if context.strips_trailing_punctuation() {
+            crate::output_cleaning::strip_trailing_punctuation(&mut engine_result.polished_text);
+        }
         engine_result.polished_text = self.deps.text_inserter.enrich_dictation_text(
             session_id, engine_result.polished_text, engine_result.duration_ms,
         );
@@ -21038,11 +21045,20 @@ mod tests {
 
     #[tokio::test]
     async fn final_insertion_uses_polished_text_not_raw_transcript() {
+        assert_final_insertion(false, "已经完成，继续吗？").await;
+    }
+
+    #[tokio::test]
+    async fn trailing_punctuation_setting_applies_to_insertion_and_history_but_not_raw_text() {
+        assert_final_insertion(true, "已经完成，继续吗").await;
+    }
+
+    async fn assert_final_insertion(strip_punctuation: bool, expected: &str) {
         use crate::testing::{FixtureDictationEngine, FixtureInsertionAction, FixtureTextInserter};
 
         let data_dir = TestDataDir::new("polished-final-insertion");
         let inserter = FixtureTextInserter::with_outcome(InsertOutcome::Inserted);
-        let engine = FixtureDictationEngine::successful("raw transcript", "polished final");
+        let engine = FixtureDictationEngine::successful("raw transcript.", "已经完成，继续吗？");
         let backend = OpenLessBackend::new(
             BackendConfig {
                 data_dir: data_dir.path().to_path_buf(),
@@ -21064,34 +21080,45 @@ mod tests {
             },
         )
         .unwrap();
+        let mut prefs = backend.get_preferences();
+        prefs.strip_trailing_punctuation = strip_punctuation;
+        backend.set_preferences(prefs).unwrap();
         backend.start().await.unwrap();
         let session_id = backend.start_dictation().await.unwrap();
 
         let result = backend.stop_dictation().await.unwrap();
-        assert_eq!(result.raw_text, "raw transcript");
-        assert_eq!(result.polished_text, "polished final");
+        assert_eq!(result.raw_text, "raw transcript.");
+        assert_eq!(result.polished_text, expected);
+        assert_eq!(backend.list_history().unwrap()[0].final_text, expected);
         assert_eq!(
             inserter.actions(),
             vec![
                 FixtureInsertionAction::Prepare(session_id),
                 FixtureInsertionAction::Insert {
                     session_id,
-                    text: "polished final".into(),
+                    text: expected.into(),
                 },
             ]
         );
     }
 
-    async fn assert_streaming_polish_deltas_flush_before_final_insert(translation: bool) {
+    async fn assert_streaming_polish_deltas_flush_before_final_insert(
+        translation: bool,
+        strip_punctuation: bool,
+    ) {
         use crate::testing::{FixtureDictationEngine, FixtureInsertionAction, FixtureTextInserter};
 
         let data_dir = TestDataDir::new("streaming-insert");
         let (first, second) = if translation {
-            ("Hello", " 🌍")
+            ("Hello,", " 🌍!")
         } else {
-            ("你", "好")
+            ("你好，", "世界。")
         };
         let output = format!("{first}{second}");
+        let mut delivered = output.clone();
+        if strip_punctuation {
+            delivered.pop();
+        }
         let engine = FixtureDictationEngine::successful("raw", &output).with_polish_deltas(vec![
             crate::types::PolishDelta {
                 text: first.into(),
@@ -21130,6 +21157,7 @@ mod tests {
         preferences.streaming_insert = true;
         preferences.streaming_insert_save_clipboard = false;
         preferences.windows_insertion_mode = crate::shared_types::WindowsInsertionMode::SendInput;
+        preferences.strip_trailing_punctuation = strip_punctuation;
         preferences.translation_target_language = "English".into();
         preferences.working_languages = vec!["简体中文".into()];
         backend.set_preferences(preferences).unwrap();
@@ -21158,7 +21186,7 @@ mod tests {
         assert!(deltas[2].is_final);
         assert_eq!(deltas[2].text, output);
         let history = backend.list_history().unwrap();
-        assert_eq!(history[0].final_text, output);
+        assert_eq!(history[0].final_text, delivered);
         assert_eq!(history[0].translation_active, translation);
 
         assert_eq!(
@@ -21167,7 +21195,7 @@ mod tests {
                 FixtureInsertionAction::Prepare(session_id),
                 FixtureInsertionAction::Write {
                     session_id,
-                    text: output.clone(),
+                    text: delivered,
                 },
                 FixtureInsertionAction::Insert {
                     session_id,
@@ -21179,12 +21207,19 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_polish_deltas_flush_before_the_final_insert() {
-        assert_streaming_polish_deltas_flush_before_final_insert(false).await;
+        assert_streaming_polish_deltas_flush_before_final_insert(false, false).await;
     }
 
     #[tokio::test]
     async fn streaming_translation_deltas_flush_without_duplicate_final_text() {
-        assert_streaming_polish_deltas_flush_before_final_insert(true).await;
+        assert_streaming_polish_deltas_flush_before_final_insert(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn trailing_punctuation_is_held_for_streamed_dictation_and_translation() {
+        for translation in [false, true] {
+            assert_streaming_polish_deltas_flush_before_final_insert(translation, true).await;
+        }
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]

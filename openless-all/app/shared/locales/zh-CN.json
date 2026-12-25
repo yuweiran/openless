@@ -1796,6 +1796,8 @@
       "voiceActivationFinishPhrase": "完成命令",
       "voiceActivationTimeoutEnabled": "超时自动结束",
       "voiceActivationTimeoutSeconds": "超时秒数",
+      "stripTrailingPunctuationLabel": "去掉末尾标点",
+      "stripTrailingPunctuationDesc": "只去掉整段文字末尾的句号、问号等标点，保留中间的标点。",
       "muteDuringRecordingLabel": "录音时静音",
       "muteDuringRecordingDesc": "录音期间临时静音系统输出，避免扬声器回音。",
       "audioCueLabel": "录音提示音",

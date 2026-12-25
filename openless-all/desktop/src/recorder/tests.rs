@@ -153,6 +153,126 @@ fn raw_archive_normalizes_native_stereo_rate_to_the_canonical_wav_format() {
     std::fs::remove_file(path).unwrap();
 }
 
+fn flush_worker(sender: &AudioProcessingSender) {
+    let (done, ack) = channel();
+    sender
+        .send(AudioProcessingMessage::Flush {
+            done,
+            muted_start: None,
+        })
+        .unwrap();
+    ack.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn muted_capture_excludes_queued_and_late_playback_from_asr_and_both_archives() {
+    let sink = CaptureSink::new(STAGED_CAPTURE_MAX_BYTES);
+    let state = Arc::new(StreamState::new());
+    let (worker, sender) = AudioProcessingWorker::start_with_targets(
+        Default::default(),
+        sink.clone(),
+        Arc::new(|_| {}),
+        None,
+        None,
+        state.clone(),
+        true,
+        None,
+        Some(sink.raw_tap_slot()),
+    )
+    .unwrap();
+    *state.processor_sender.lock() = Some(sender.clone());
+    let staged = StagedRecorder {
+        recorder: Some(Recorder {
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            join_handle: Mutex::new(None),
+            archive_writer: None,
+            raw_archive_writer: None,
+            state,
+        }),
+        runtime_errors: Some(channel().1),
+        sink,
+    };
+    let send = |captured_at, samples| {
+        sender
+            .send(AudioProcessingMessage::Frame(RawAudioFrame {
+                captured_at,
+                samples,
+                channels: 2,
+                input_sample_rate: TARGET_SAMPLE_RATE,
+                generation: 0,
+            }))
+            .unwrap();
+    };
+    let epoch = Instant::now();
+    let muted_at = epoch + Duration::from_millis(10);
+    send(epoch, vec![0.9; 160]);
+    staged.begin_muted_capture(muted_at);
+    let processed = archive_test_path("openless-muted");
+    let raw = processed.with_extension("raw.wav");
+    let consumer = Arc::new(RecordingConsumer::default());
+    let (recorder, _, active) = staged
+        .commit(
+            consumer.clone(),
+            Arc::new(|_| {}),
+            ArchiveTargets {
+                processed: Some(processed.clone()),
+                raw: Some(raw.clone()),
+                write_processed: true,
+            },
+        )
+        .unwrap();
+    assert!(active);
+    // One late callback is entirely before mute. The next straddles mute.
+    send(epoch + Duration::from_millis(5), vec![0.9; 128]);
+    let mut overlap = vec![0.9; 32];
+    overlap.extend([0.25; 32]);
+    send(muted_at - Duration::from_millis(1), overlap);
+    send(muted_at + Duration::from_millis(1), vec![0.25; 32]);
+    worker.finish();
+    recorder.stop();
+    let expected = openless_core::pcm_f32_to_i16_le(&[0.25; 32]);
+    assert_eq!(consumer.chunks.lock().unwrap().concat(), expected);
+    for path in [processed, raw] {
+        assert_eq!(&std::fs::read(&path).unwrap()[44..], expected);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn muted_warm_capture_clears_only_its_own_preroll_and_level() {
+    let hub = WarmCaptureHub::new();
+    hub.sink.consume_pcm_chunk(&[1, 2]);
+    hub.sink.arm(8, true).unwrap();
+    hub.sink.arm(9, true).unwrap();
+    hub.sink.consume_pcm_chunk(&[3, 4]);
+    hub.sink.publish_level(0.9);
+    let staged = WarmStagedRecorder {
+        hub: hub.clone(),
+        press_id: 8,
+        consumed: false,
+    };
+    staged.begin_muted_capture(Instant::now());
+    hub.sink.consume_pcm_chunk(&[5, 6]);
+    hub.sink.publish_level(0.25);
+    let consumer = Arc::new(RecordingConsumer::default());
+    let (capture, _, _) = staged
+        .commit(
+            consumer.clone(),
+            Arc::new(|level| assert_eq!(level, 0.25)),
+            ArchiveTargets::default(),
+        )
+        .unwrap();
+    hub.sink.consume_pcm_chunk(&[7, 8]);
+    assert_eq!(consumer.chunks.lock().unwrap().concat(), [5, 6, 7, 8]);
+    capture.stop();
+    let other = Arc::new(RecordingConsumer::default());
+    hub.sink
+        .promote(9, other.clone(), Arc::new(|_| {}), None, None)
+        .unwrap();
+    assert_eq!(other.chunks.lock().unwrap().concat(), [1, 2, 3, 4, 5, 6, 7, 8]);
+    hub.release_claim(9);
+}
+
 #[test]
 fn raw_archive_resampling_restarts_with_each_warm_recording_segment() {
     let path = archive_test_path("openless-raw-segments");
@@ -180,9 +300,7 @@ fn raw_archive_resampling_restarts_with_each_warm_recording_segment() {
                 generation: 0,
             }))
             .unwrap();
-        let (done, ack) = channel();
-        sender.send(AudioProcessingMessage::Flush(done)).unwrap();
-        ack.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        flush_worker(&sender);
     }
     drop(sender);
     worker.finish();
@@ -305,11 +423,7 @@ fn audio_processing_backlog_sheds_enhancement_without_losing_pcm() {
                 .is_ok());
         }
         resume_tx.send(()).unwrap();
-        let (done_tx, done_rx) = channel();
-        sender.send(AudioProcessingMessage::Flush(done_tx)).unwrap();
-        done_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        flush_worker(&sender);
     }
     worker.finish();
     let delivered: Vec<u8> = consumer
@@ -455,11 +569,7 @@ fn audio_processing_flush_delivers_tail_to_asr_and_archive_before_reset() {
             generation: 0,
         }))
         .unwrap();
-    let (done_tx, done_rx) = channel();
-    sender.send(AudioProcessingMessage::Flush(done_tx)).unwrap();
-    done_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
+    flush_worker(&sender);
     assert_eq!(
         consumer
             .chunks
@@ -1011,9 +1121,7 @@ fn flush_resets_the_dropout_detector_and_the_reopen_budget() {
     let (state, worker, sender) = dropout_worker();
     send_mono_16k(&sender, dropout_signal(0.5, 1, 16_000, 0.25));
     state.input_reopen_attempts.store(2, Ordering::Release);
-    let (done, ack) = channel();
-    sender.send(AudioProcessingMessage::Flush(done)).unwrap();
-    ack.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    flush_worker(&sender);
     assert_eq!(state.input_reopen_attempts.load(Ordering::Acquire), 0);
     send_mono_16k(&sender, dropout_zeros(3.0, 1, 16_000));
     settle(&sender);

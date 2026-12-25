@@ -1775,6 +1775,8 @@
       "echoCancellationDesc": "Use local playback as a reference to reduce echo in recordings. Applies to the next recording.",
       "audioEnhancementLabel": "Speech enhancement",
       "audioEnhancementDesc": "Reduce background noise and adjust volume automatically. Applies to the next recording.",
+      "stripTrailingPunctuationLabel": "Remove trailing punctuation",
+      "stripTrailingPunctuationDesc": "Remove punctuation only at the end of the entire text. Keep punctuation between sentences.",
       "muteDuringRecordingLabel": "Mute while recording",
       "muteDuringRecordingDesc": "Temporarily mute system output during voice input to avoid speaker echo.",
       "audioCueLabel": "Recording start sound",

@@ -539,6 +539,8 @@ pub struct UserPreferences {
     /// for existing users.
     #[serde(default)]
     pub paste_shortcut: PasteShortcut,
+    /// Remove terminal punctuation from the final dictated text on this device.
+    pub strip_trailing_punctuation: bool,
     /// Windows: whether TSF failure may fall back to batched Unicode
     /// SendInput / clipboard. The clipboard copy happens only after Unicode
     /// SendInput fails, avoiding text loss. Default on for usability; turn
@@ -1176,6 +1178,7 @@ impl UserPreferences {
             insert_at_current_cursor: false,
             restore_clipboard_after_paste: true,
             paste_shortcut: PasteShortcut::default(),
+            strip_trailing_punctuation: profile.default_strip_trailing_punctuation,
             allow_non_tsf_insertion_fallback: true,
             windows_insertion_mode: WindowsInsertionMode::default(),
             windows_sendinput_newline_mode: WindowsSendInputNewlineMode::default(),

@@ -106,7 +106,7 @@ fn classify_submit_reply(reply: u32) -> WindowsImeIpcResult<()> {
         code if is_failed_hresult(code) => Err(WindowsImeIpcError::Io(format!(
             "IME could not queue the submit: hresult:0x{code:08X}"
         ))),
-        other => Err(WindowsImeIpcError::Protocol(format!(
+        other => Err(WindowsImeIpcError::OutcomeUnknown(format!(
             "unexpected IME submit reply 0x{other:08X}"
         ))),
     }
@@ -121,17 +121,11 @@ fn classify_query_reply(reply: u32) -> WindowsImeIpcResult<Option<ImeSubmitStatu
             Ok(Some(ImeSubmitStatus::CompositionRecoveryRequired))
         }
         IME_STATUS_NOT_DISPATCHED => Ok(Some(ImeSubmitStatus::NotDispatched)),
-        HRESULT_TIMEOUT | HRESULT_CANCELLED => {
-            Err(WindowsImeIpcError::OutcomeUnknown(format!(
-                "native IME submission may still complete after hresult:0x{reply:08X}"
-            )))
-        }
-        code if is_failed_hresult(code) => {
-            log::warn!(
-                "[windows-ime] submit result status=Rejected error_code=hresult:0x{code:08X}"
-            );
-            Ok(Some(ImeSubmitStatus::Rejected))
-        }
+        // The edit may have changed the document before a later TSF call failed.
+        // Only the explicit NotDispatched status guarantees a safe retry.
+        code if is_failed_hresult(code) => Err(WindowsImeIpcError::OutcomeUnknown(format!(
+            "native IME submission may have applied text before hresult:0x{code:08X}"
+        ))),
         other => Err(WindowsImeIpcError::OutcomeUnknown(format!(
             "ambiguous post-dispatch reply 0x{other:08X}"
         ))),
@@ -140,8 +134,15 @@ fn classify_query_reply(reply: u32) -> WindowsImeIpcResult<Option<ImeSubmitStatu
 
 fn next_submit_token() -> u32 {
     static SEQUENCE: AtomicU32 = AtomicU32::new(1);
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) & 0xFFFF;
-    (((std::process::id() & 0xFFFF) << 16) | sequence).max(1)
+    // An idle editor remembers the last token it processed. Use the PID as
+    // a starting offset without recycling that token after 65,536 edits.
+    let offset = std::process::id() << 16;
+    loop {
+        let token = offset.wrapping_add(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        if token != 0 {
+            return token;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,6 +362,11 @@ mod windows_message {
         lp_data: *const c_void,
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetLastError(code: u32);
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn FindWindowExW(
@@ -507,9 +513,9 @@ mod windows_message {
                 "IME window refused the message (target runs at a higher integrity level)"
                     .to_string(),
             ),
-            SendFailure::NotDelivered(code) => {
-                WindowsImeIpcError::Io(format!("sending to the IME window failed: OS error {code}"))
-            }
+            SendFailure::NotDelivered(code) => WindowsImeIpcError::OutcomeUnknown(format!(
+                "could not confirm delivery to the IME window: OS error {code}"
+            )),
         })?;
         operation.record(crate::issue1266_debug::Event::SubmitAck,
             if reply == IME_STATUS_ACCEPTED { crate::issue1266_debug::Outcome::Accepted }
@@ -748,6 +754,8 @@ mod windows_message {
         };
         let mut reply = 0usize;
         let delivered = unsafe {
+            // A timeout can leave the previous operation's last error intact.
+            SetLastError(0);
             SendMessageTimeoutW(
                 hwnd,
                 WM_COPYDATA,
@@ -798,12 +806,14 @@ mod tests {
     }
 
     #[test]
-    fn submit_tokens_are_nonzero_and_change_between_submits() {
+    fn submit_tokens_stay_nonzero_and_distinct_across_the_16_bit_boundary() {
         let first = next_submit_token();
-        let second = next_submit_token();
         assert_ne!(first, 0);
-        assert_ne!(second, 0);
-        assert_ne!(first, second);
+        for _ in 0..=u16::MAX {
+            let token = next_submit_token();
+            assert_ne!(token, 0);
+            assert_ne!(token, first);
+        }
     }
 
     #[test]
@@ -1003,28 +1013,35 @@ mod tests {
     #[test]
     fn submit_reply_failures_are_definite_and_allow_fallback() {
         assert_eq!(classify_submit_reply(IME_STATUS_ACCEPTED), Ok(()));
-        for reply in [0, IME_STATUS_BAD_REQUEST, IME_STATUS_COMMITTED, 0x8007_000E] {
+        for reply in [0, IME_STATUS_BAD_REQUEST, 0x8007_000E] {
             let error = classify_submit_reply(reply).unwrap_err();
             assert!(!error.is_outcome_unknown(), "reply 0x{reply:08X}");
         }
     }
 
     #[test]
-    fn query_reply_reports_pending_committed_and_definite_rejection() {
+    fn unexpected_submit_ack_cannot_trigger_a_second_insertion() {
+        for reply in [IME_STATUS_PENDING, IME_STATUS_COMMITTED, 0x1234] {
+            assert!(classify_submit_reply(reply).unwrap_err().is_outcome_unknown());
+        }
+    }
+
+    #[test]
+    fn query_reply_distinguishes_pending_committed_and_not_dispatched() {
         assert_eq!(classify_query_reply(IME_STATUS_PENDING), Ok(None));
         assert_eq!(
             classify_query_reply(IME_STATUS_COMMITTED),
             Ok(Some(ImeSubmitStatus::Committed))
         );
         assert_eq!(
-            classify_query_reply(0x8000_4005),
-            Ok(Some(ImeSubmitStatus::Rejected))
+            classify_query_reply(IME_STATUS_NOT_DISPATCHED),
+            Ok(Some(ImeSubmitStatus::NotDispatched))
         );
     }
 
     #[test]
-    fn native_timeout_and_cancel_responses_are_not_safe_to_retry() {
-        for reply in [HRESULT_TIMEOUT, HRESULT_CANCELLED] {
+    fn post_dispatch_errors_are_not_safe_to_retry() {
+        for reply in [HRESULT_TIMEOUT, HRESULT_CANCELLED, 0x8000_4005, 0x8000_4004] {
             assert!(matches!(
                 classify_query_reply(reply),
                 Err(WindowsImeIpcError::OutcomeUnknown(_))

@@ -22,6 +22,7 @@ impl HostProfiles {
             HostShortcutRules::Windows,
         );
         profile.default_asr_provider = "foundry-local-whisper".into();
+        profile.default_strip_trailing_punctuation = true;
         profile.supports_sherpa_fallback = true;
         profile.activity_apps_file = "activity-apps-v2.json".into();
         profile.deprecated_preference_keys = vec![

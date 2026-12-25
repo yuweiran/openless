@@ -1028,6 +1028,12 @@ pub(crate) struct WarmActiveCapture {
 }
 
 impl WarmStagedRecorder {
+    pub(crate) fn begin_muted_capture(&self, muted_at: Instant) {
+        let _lifecycle = self.hub.lifecycle_gate.lock();
+        StagedAudio::Warm(Arc::clone(&self.hub.sink), self.press_id)
+            .begin_after_mute(self.hub.recorder.lock().as_ref(), muted_at);
+    }
+
     pub(crate) fn capture_hub(&self) -> Arc<WarmCaptureHub> {
         Arc::clone(&self.hub)
     }
@@ -1586,7 +1592,7 @@ impl WarmCaptureHub {
         self.runtime_fallback_claims.lock().remove(&press_id);
         if self.sink.is_last_promoted_claim(press_id) {
             if let Some(recorder) = self.recorder.lock().as_ref() {
-                recorder.drain_pending_audio();
+                recorder.flush_pending_audio(None);
             }
         }
         let target = self.sink.take_claim(press_id);
@@ -1916,15 +1922,18 @@ impl Recorder {
         self.archive_writer.as_ref().map(|writer| writer.status())
     }
 
-    pub(crate) fn drain_pending_audio(&self) {
+    // Finish queued frames and any resampler/DSP tail before clearing staged
+    // audio. A device callback can still arrive late with a pre-mute timestamp.
+    fn flush_pending_audio(&self, muted_start: Option<(Instant, StagedAudio)>) -> bool {
         let sender = self.state.processor_sender.lock().clone();
         let Some(sender) = sender else {
-            return;
+            return false;
         };
-        let (done_tx, done_rx) = channel();
-        if sender.send(AudioProcessingMessage::Flush(done_tx)).is_ok() {
-            let _ = done_rx.recv();
-        }
+        let (done, ack) = channel();
+        sender
+            .send(AudioProcessingMessage::Flush { done, muted_start })
+            .is_ok()
+            && ack.recv().is_ok()
     }
 
     pub fn stop(self) {
@@ -2025,6 +2034,11 @@ impl Recorder {
 }
 
 impl StagedRecorder {
+    pub(crate) fn begin_muted_capture(&self, muted_at: Instant) {
+        StagedAudio::Cold(Arc::clone(&self.sink))
+            .begin_after_mute(self.recorder.as_ref(), muted_at);
+    }
+
     pub(crate) fn capture_id(&self) -> u64 {
         self.recorder
             .as_ref()
@@ -2831,9 +2845,67 @@ struct RawAudioFrame {
     generation: u64,
 }
 
+impl RawAudioFrame {
+    fn trim_before(&mut self, start: Instant) {
+        if self.captured_at >= start {
+            return;
+        }
+        let elapsed = start.duration_since(self.captured_at);
+        let frames =
+            (elapsed.as_nanos() * u128::from(self.input_sample_rate)).div_ceil(1_000_000_000);
+        let skip = (frames * self.channels as u128).min(self.samples.len() as u128);
+        self.samples.drain(..skip as usize);
+        self.captured_at = start;
+    }
+}
+
+#[derive(Clone)]
+enum StagedAudio {
+    Cold(Arc<CaptureSink>),
+    Warm(Arc<WarmCaptureSink>, u64),
+}
+
+impl StagedAudio {
+    fn begin_after_mute(self, recorder: Option<&Recorder>, muted_at: Instant) {
+        if !recorder.is_some_and(|r| r.flush_pending_audio(Some((muted_at, self.clone())))) {
+            // A disconnected worker can still have a staged prefix.
+            self.clear();
+        }
+    }
+
+    fn clear(self) {
+        match self {
+            Self::Cold(sink) => {
+                if let CaptureSinkState::Staging { pcm } = &mut *sink.state.lock() {
+                    pcm.clear();
+                }
+            }
+            Self::Warm(sink, press_id) => {
+                // A warm microphone can have other claims. Leave their audio alone.
+                let mut state = sink.state.lock();
+                let WarmCaptureSinkState::Ring { claims, .. } = &mut *state;
+                if let Some(WarmCaptureClaim::Staging {
+                    pcm,
+                    pre_roll_bytes,
+                    max_level,
+                    ..
+                }) = claims.get_mut(&press_id)
+                {
+                    pcm.clear();
+                    *pre_roll_bytes = 0;
+                    *max_level = 0.0;
+                }
+            }
+        }
+    }
+}
+
 enum AudioProcessingMessage {
     Frame(RawAudioFrame),
-    Flush(Sender<()>),
+    Flush {
+        done: Sender<()>,
+        muted_start: Option<(Instant, StagedAudio)>,
+    },
     Shutdown,
 }
 
@@ -3275,6 +3347,7 @@ impl AudioProcessingWorker {
                 let mut dropout_request_id = 0;
                 let mut dropout_armed_at = 0;
                 let mut newest_generation = 0;
+                let mut accept_from = None;
                 let mut input_format: Option<(u32, usize)> = None;
                 let deliver = |chunk: openless_core::audio::NormalizedPcmChunk| {
                     state.note_first_pcm(true);
@@ -3291,9 +3364,15 @@ impl AudioProcessingWorker {
                 while let Ok(queued) = receiver.recv() {
                     let QueuedAudioProcessingMessage { message, _reservation } = queued;
                     match message {
-                        AudioProcessingMessage::Frame(frame) => {
+                        AudioProcessingMessage::Frame(mut frame) => {
                             if frame.generation < newest_generation {
                                 continue;
+                            }
+                            if let Some(start) = accept_from {
+                                frame.trim_before(start);
+                                if frame.samples.is_empty() {
+                                    continue;
+                                }
                             }
                             if frame.generation > newest_generation {
                                 newest_generation = frame.generation;
@@ -3390,11 +3469,17 @@ impl AudioProcessingWorker {
                             drop(tap_slot);
 
                         }
-                        AudioProcessingMessage::Flush(done) => {
+                        AudioProcessingMessage::Flush { done, muted_start } => {
                             if let Some(chunk) = processor.finish() {
                                 deliver(chunk);
                             }
                             summary.log_and_reset(&state);
+                            // Clear on this worker before the next frame, so waking
+                            // the committing thread late cannot erase new speech.
+                            accept_from = muted_start.map(|(start, staged)| {
+                                staged.clear();
+                                start
+                            });
                             processor = new_processor();
                             raw_normalizer = openless_core::audio::PcmNormalizer::default();
                             enhancement_enabled = processing.enhancement_enabled;

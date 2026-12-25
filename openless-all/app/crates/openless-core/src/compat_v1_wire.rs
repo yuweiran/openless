@@ -101,6 +101,8 @@ struct UserPreferencesWire {
     restore_clipboard_after_paste: bool,
     #[serde(default)]
     paste_shortcut: PasteShortcut,
+    #[serde(default, deserialize_with = "present")]
+    strip_trailing_punctuation: Option<bool>,
     #[serde(default = "default_true")]
     allow_non_tsf_insertion_fallback: bool,
     #[serde(default)]
@@ -595,6 +597,9 @@ impl UserPreferencesWire {
             insert_at_current_cursor: wire.insert_at_current_cursor,
             restore_clipboard_after_paste: wire.restore_clipboard_after_paste,
             paste_shortcut: wire.paste_shortcut,
+            strip_trailing_punctuation: wire
+                .strip_trailing_punctuation
+                .unwrap_or(defaults.strip_trailing_punctuation),
             allow_non_tsf_insertion_fallback: wire.allow_non_tsf_insertion_fallback,
             windows_insertion_mode: resolve_windows_insertion_mode(
                 wire.windows_insertion_mode,
@@ -921,6 +926,28 @@ mod tests {
     use crate::host_profiles::HostProfileFactories as _;
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn trailing_punctuation_defaults_follow_the_host_and_preserve_explicit_choices() {
+        for (profile, expected) in [
+            (PlatformProfile::windows(), true),
+            (PlatformProfile::macos(false), false),
+            (PlatformProfile::linux(), false),
+            (PlatformProfile::portable(), false),
+        ] {
+            let defaults = UserPreferences::default_for_profile(&profile);
+            let prefs = UserPreferences::decode_value_with_profile(json!({}), &profile).unwrap();
+            assert_eq!(defaults.strip_trailing_punctuation, expected);
+            assert_eq!(prefs.strip_trailing_punctuation, expected);
+            let edits = BTreeMap::from([("/stripTrailingPunctuation".into(), json!(!expected))]);
+            let edited = crate::preference_patch::patch_preferences(&prefs, &edits, &profile)
+                .unwrap();
+            let saved = serde_json::to_value(edited).unwrap();
+            assert_eq!(saved["stripTrailingPunctuation"], !expected);
+            let loaded = UserPreferences::decode_value_with_profile(saved, &profile).unwrap();
+            assert_eq!(loaded.strip_trailing_punctuation, !expected);
+        }
+    }
 
     #[test]
     fn partial_hotkeys_and_salvaged_fields_use_the_supplied_profile() {

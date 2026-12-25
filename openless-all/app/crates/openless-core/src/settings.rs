@@ -19,6 +19,7 @@ pub struct DictationInsertionContext {
     pub insert_at_current_cursor: bool,
     pub restore_clipboard_after_paste: bool,
     pub paste_shortcut: PasteShortcut,
+    pub strip_trailing_punctuation: bool,
     pub windows_insertion_mode: WindowsInsertionMode,
     pub windows_sendinput_newline_mode: WindowsSendInputNewlineMode,
     pub macos_newline_mode: MacosNewlineMode,
@@ -61,6 +62,7 @@ impl DictationInsertionContext {
             insert_at_current_cursor: insertion_preferences.insert_at_current_cursor,
             restore_clipboard_after_paste: insertion_preferences.restore_clipboard_after_paste,
             paste_shortcut: insertion_preferences.paste_shortcut,
+            strip_trailing_punctuation: insertion_preferences.strip_trailing_punctuation,
             windows_insertion_mode: insertion_preferences.windows_insertion_mode,
             windows_sendinput_newline_mode: insertion_preferences.windows_sendinput_newline_mode,
             macos_newline_mode: resolve_macos_newline_mode(

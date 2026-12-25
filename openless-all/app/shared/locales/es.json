@@ -1775,6 +1775,8 @@
       "echoCancellationDesc": "Usa la reproducción local como referencia para reducir el eco. Se aplica a la próxima grabación.",
       "audioEnhancementLabel": "Mejora de voz",
       "audioEnhancementDesc": "Reduce el ruido de fondo y ajusta el volumen automáticamente. Se aplica a la próxima grabación.",
+      "stripTrailingPunctuationLabel": "Quitar la puntuación final",
+      "stripTrailingPunctuationDesc": "Quita solo los signos de puntuación al final del texto. Conserva los del resto del texto.",
       "muteDuringRecordingLabel": "Silenciar durante la grabación",
       "muteDuringRecordingDesc": "Silencia temporalmente el sonido del sistema durante la entrada de voz para evitar el eco de los altavoces.",
       "audioCueLabel": "Sonido al iniciar la grabación",

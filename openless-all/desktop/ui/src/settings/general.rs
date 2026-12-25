@@ -301,6 +301,13 @@ impl Workspace {
                         .voice_activation_enabled
                         .then(|| self.voice_activation_settings(cx)),
                 })
+                .child(self.switch_row(
+                    "/stripTrailingPunctuation",
+                    "settings.recording.stripTrailingPunctuationLabel",
+                    "settings.recording.stripTrailingPunctuationDesc",
+                    v.strip_trailing_punctuation,
+                    cx,
+                ))
             })
             .child(self.switch_row(
                 "/muteDuringRecording",
